@@ -1,0 +1,6 @@
+apiVersion: v2
+name: aquaduct
+description: Helm chart for Aquaduct server
+type: application
+version: 0.1.0
+appVersion: "latest"

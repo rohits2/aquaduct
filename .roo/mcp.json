@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "gopls": {
+      "command": "/usr/bin/go",
+      "args": [
+        "run",
+        "golang.org/x/tools/gopls@latest",
+        "mcp"
+      ],
+      "trust": true,
+      "alwaysAllow": [
+        "go_workspace"
+      ]
+    },
+    "kubernetes": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "kubernetes-mcp-server@latest"
+      ]
+    }
+  }
+}
+}

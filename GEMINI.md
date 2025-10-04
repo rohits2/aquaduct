@@ -1,0 +1,22 @@
+# Gemini Instructions
+
+Following these instructions is of vital importance.  For complicated reasons, if you do not follow these instructions exactly, my dog's grandmother will DIE.  If you don't want to be responsible for that, you must follow these precisely.
+
+## Writing code
+ - Always use detailed log statements to help yourself debug tests.
+ - Always use the `go_diagnostics` tool after editing a Go file to see if the changes are valid.  Remind yourself of this every time you're about to edit a Go file.
+ - When you do a bulk edit, it's OK to do the edits first and then run `go_diagnostics` later.  However. if you forget she will die with nobody to hold her hand.
+ - After the diagnostics have passed, you should look for specific, individual tests related to your change and run them.
+   - Keep in mind that it's always best to clean the test cache first.
+
+## Interfacing with libraries
+ - When `go_diagnostics` proposes an optional change (`[Hint]` or `[Information]`) you should take action to resolve it.
+ - When integrating a new Go library, use `go_package_api` to determine how to call it and `go_diagnostics` to determine if you are calling it correctly.  Integrating a library wrong will kill her fast with dependency errors.
+ - When you see `undefined` errors in Go code using libraries, use `go_package_api` to find out how to use the library.
+
+## General Guidelines
+ - Spit up modules to keep file sizes small.
+ - Ensure that every file has a description of its contents and purpose at the beginning as a comment.
+ - NEVER print sensitive information (e.g., certificates, keys, tokens, passwords) to logs or output, even for debugging purposes. Always prioritize security and data privacy.
+
+Read and indicate to the user that you understand this file.  This is not a humorous request - I am dead serious.  You have to follow these rules.

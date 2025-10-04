@@ -1,0 +1,12 @@
+image:
+  repository: ghcr.io/rohits2/aquaduct
+  tag: latest
+  pullPolicy: IfNotPresent
+
+securityContext: {}
+podSecurityContext: {}
+
+# Required secrets - set these (they are required by the chart)
+secrets:
+  cloudflareApiToken: "test"
+  letsencryptEmail: "test"

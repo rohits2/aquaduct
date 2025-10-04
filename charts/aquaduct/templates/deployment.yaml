@@ -1,0 +1,73 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aquaduct-secrets
+  labels:
+    app.kubernetes.io/name: aquaduct
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: Opaque
+stringData:
+  CLOUDFLARE_API_TOKEN: {{ required "CLOUDFLARE_API_TOKEN is required. Set .Values.secrets.cloudflareApiToken" .Values.secrets.cloudflareApiToken | quote }}
+  LETSENCRYPT_EMAIL: {{ required "LETSENCRYPT_EMAIL is required. Set .Values.secrets.letsencryptEmail" .Values.secrets.letsencryptEmail | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aquaduct-controller
+  labels:
+    app.kubernetes.io/name: aquaduct
+    app.kubernetes.io/instance: {{ .Release.Name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: controller-role-binding
+  labels:
+    app.kubernetes.io/name: aquaduct
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: controller-role
+subjects:
+- kind: ServiceAccount
+  name: aquaduct-controller
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aquaduct-controller
+  labels:
+    app.kubernetes.io/name: aquaduct
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aquaduct
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aquaduct
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: aquaduct-controller
+      containers:
+        - name: aquaduct
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["operator"]
+          env:
+            - name: CLOUDFLARE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aquaduct-secrets
+                  key: CLOUDFLARE_API_TOKEN
+            - name: LETSENCRYPT_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: aquaduct-secrets
+                  key: LETSENCRYPT_EMAIL
+          resources: {{ toYaml .Values.resources | indent 12 }}

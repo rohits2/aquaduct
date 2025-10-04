@@ -1,0 +1,8 @@
+To install the chart with the default image:
+  helm install my-aquaduct charts/aquaduct
+
+To override the image:
+  helm install my-aquaduct charts/aquaduct --set image.repository=ghcr.io/rohits2/aquaduct --set image.tag=latest
+
+To change the command/args:
+  helm install my-aquaduct charts/aquaduct --set command[0]=host --set args[0]="--control-port" --set args[1]=42981
