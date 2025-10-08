@@ -156,7 +156,7 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 }
 
 func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, resolvedIPs []string, r *AquaductDomainReconciler, logger logr.Logger) (*batchv1.CronJob, error) {
-	cronName := ad.Name + "-ddns-cronjob"
+	cronName := ad.Name + "-ddns"
 	cronLookup := types.NamespacedName{Name: cronName, Namespace: ad.Namespace}
 	cronExists := true
 	observedCron := &batchv1.CronJob{

@@ -24,7 +24,7 @@ var _ = Describe("AquaductDomain controller", func() {
 	const (
 		AquaductDomainName      = "test-domain"
 		AquaductDomainNamespace = "default"
-		CronJobName             = AquaductDomainName + "-ddns-cronjob"
+		CronJobName             = AquaductDomainName + "-ddns"
 
 		timeout  = time.Second * 1
 		interval = time.Millisecond * 20
@@ -454,7 +454,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
 
 			By("Waiting for CronJob to be created")
-			cronJobLookupKey := types.NamespacedName{Name: AquaductDomainName + "-ddns-cronjob", Namespace: AquaductDomainNamespace}
+			cronJobLookupKey := types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}
 			createdCronJob := &batchv1.CronJob{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
