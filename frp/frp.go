@@ -183,6 +183,11 @@ func FRPS(ctx context.Context, token string, controlPort int, httpVhostPort, htt
 		return fmt.Errorf("HTTPS vhost port %d is not available: %v", httpsVhostPort, err)
 	}
 
+	// Ensure /tmp exists since we're using scratch base image
+	if err := os.MkdirAll("/tmp", 0755); err != nil {
+		return fmt.Errorf("failed to create /tmp: %v", err)
+	}
+
 	tempDir, err := os.MkdirTemp("", "frps-*")
 	if err != nil {
 		return err
@@ -299,6 +304,11 @@ func FRPC(ctx context.Context, token, frpsURL, src, dst string, certPath, keyPat
 	binaryPath, err := getFRPCBinaryPath()
 	if err != nil {
 		return err
+	}
+
+	// Ensure /tmp exists since we're using scratch base image
+	if err := os.MkdirAll("/tmp", 0755); err != nil {
+		return fmt.Errorf("failed to create /tmp: %v", err)
 	}
 
 	tempDir, err := os.MkdirTemp("", "frpc-*")

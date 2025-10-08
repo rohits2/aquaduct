@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 
 	certmanager "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/go-logr/logr"
@@ -42,7 +43,8 @@ const frpsControlPort = 9092
 // AquaductTunnelReconciler reconciles an AquaductTunnel object
 type AquaductTunnelReconciler struct {
 	client.Client
-	Scheme *k8sruntime.Scheme
+	Scheme        *k8sruntime.Scheme
+	EventRecorder record.EventRecorder
 }
 
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaducttunnels,verbs=get;list;watch;create;update;patch;delete
@@ -68,14 +70,18 @@ func (r *AquaductTunnelReconciler) Reconcile(ctx context.Context, req reconcile.
 	// Determine list of target bastions (either explicit list in spec or all bastions in namespace)
 	targetBastions, err := r.resolveBastions(ctx, observed, logger)
 	if err != nil {
+		r.EventRecorder.Event(observed, corev1.EventTypeWarning, "BastionResolutionFailed", fmt.Sprintf("Failed to resolve bastions: %v", err))
 		return reconcile.Result{}, err
 	}
+
+	r.EventRecorder.Event(observed, corev1.EventTypeNormal, "BastionsResolved", fmt.Sprintf("Resolved %d bastions", len(targetBastions)))
 
 	// Ensure deployments for each target bastion
 	deployStatuses := make(map[string]string)
 	for _, b := range targetBastions {
 		ds, err := r.reconcileDeploymentForBastion(ctx, *observed, b, logger)
 		if err != nil {
+			r.EventRecorder.Event(observed, corev1.EventTypeWarning, "DeploymentReconciliationFailed", fmt.Sprintf("Failed to reconcile deployment for bastion %s: %v", b.Name, err))
 			return reconcile.Result{}, err
 		}
 		deployStatuses[b.Name] = ds
@@ -87,8 +93,11 @@ func (r *AquaductTunnelReconciler) Reconcile(ctx context.Context, req reconcile.
 	// Check cert-manager Certificate presence for this tunnel's destination host.
 	certStatus, err := r.checkCertificate(ctx, observed, logger)
 	if err != nil {
+		r.EventRecorder.Event(observed, corev1.EventTypeWarning, "CertificateCheckFailed", fmt.Sprintf("Failed to check certificate: %v", err))
 		return reconcile.Result{}, err
 	}
+
+	r.EventRecorder.Event(observed, corev1.EventTypeNormal, "CertificateChecked", fmt.Sprintf("Certificate status: %s", certStatus))
 
 	nn := types.NamespacedName{Name: observed.Name, Namespace: observed.Namespace}
 	desired := observed.DeepCopy()
@@ -151,7 +160,7 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 	if len(at.Spec.BastionNames) == 0 {
 		// list all bastions in this namespace
 		list := &aquaductv1alpha1.AquaductBastionList{}
-		if err := r.List(ctx, list, client.InNamespace(at.Namespace)); err != nil {
+		if err := r.List(ctx, list, client.InNamespace("aquaduct-system")); err != nil {
 			return nil, err
 		}
 		for _, b := range list.Items {
@@ -165,7 +174,7 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 	// fetch each named bastion in the tunnel's namespace
 	for _, name := range at.Spec.BastionNames {
 		b := &aquaductv1alpha1.AquaductBastion{}
-		lookup := types.NamespacedName{Name: name, Namespace: at.Namespace}
+		lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
 		if err := r.Get(ctx, lookup, b); err != nil {
 			logger.Info("failed to fetch AquaductBastion", "name", name, "error", err)
 			if k8serrors.IsNotFound(err) {
@@ -178,59 +187,49 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 			result = append(result, *b)
 		}
 	}
+	logger.Info("resolved bastions", "bastions", result)
 	return result, nil
 }
 
 func (r *AquaductTunnelReconciler) reconcileDeploymentForBastion(ctx context.Context, at aquaductv1alpha1.AquaductTunnel, b aquaductv1alpha1.AquaductBastion, logger logr.Logger) (string, error) {
-	// Deployment name: <tunnel-name>-<bastion-name>-tunnel
-	name := fmt.Sprintf("%s-%s-tunnel", at.Name, b.Name)
-	lookup := types.NamespacedName{Name: name, Namespace: at.Namespace}
-	deployExists := true
+	// Deployment name: <tunnel-name>-<bastion-name>
+	name := fmt.Sprintf("%s-%s", at.Name, b.Name)
+	lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
+	deployExists := false
 
 	observed := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
-			Namespace: at.Namespace,
+			Namespace: "aquaduct-system",
+			Labels: map[string]string{
+				"app":              "aquaduct",
+				"aquaduct_tunnel":  at.Name,
+				"aquaduct_bastion": b.Name,
+			},
 		},
 	}
-	if err := r.Get(ctx, lookup, observed); err != nil {
-		if k8serrors.IsNotFound(err) {
-			deployExists = false
-			logger.Info("Deployment not found; might have been deleted", "Deployment", lookup)
-		} else {
-			deployExists = false
-			logger.Error(err, "failed to fetch Deployment", "Deployment", lookup)
-		}
-	} else {
+	if err := r.Get(ctx, lookup, observed); err == nil {
 		deployExists = true
 	}
 
 	desired := observed.DeepCopy()
-	desired.ObjectMeta = metav1.ObjectMeta{
-		Name:      name,
-		Namespace: at.Namespace,
-		Labels: map[string]string{
-			"app":             "aquaduct",
-			"aquaduct_tunnel": at.Name,
-			"aquaduct_bastion": b.Name,
-		},
-	}
+
 	// Build command string: tests expect arguments in simple form
 	cmd := buildTunnelCommand(at.Spec.Src, at.Spec.Dst, b.Spec.Token, b.Spec.PublicIP)
 	desired.Spec = appsv1.DeploymentSpec{
 		Replicas: int32Ptr(1),
 		Selector: &metav1.LabelSelector{
 			MatchLabels: map[string]string{
-				"app":             "aquaduct",
-				"aquaduct_tunnel": at.Name,
+				"app":              "aquaduct",
+				"aquaduct_tunnel":  at.Name,
 				"aquaduct_bastion": b.Name,
 			},
 		},
 		Template: corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
-					"app":             "aquaduct",
-					"aquaduct_tunnel": at.Name,
+					"app":              "aquaduct",
+					"aquaduct_tunnel":  at.Name,
 					"aquaduct_bastion": b.Name,
 				},
 			},
@@ -247,6 +246,28 @@ func (r *AquaductTunnelReconciler) reconcileDeploymentForBastion(ctx context.Con
 		},
 	}
 
+	// Add certificate volume and mount if dst is HTTPS
+	if strings.HasPrefix(at.Spec.Dst, "https://") {
+		certSecretName := at.Name + "-tls-secret"
+		desired.Spec.Template.Spec.Volumes = []corev1.Volume{
+			{
+				Name: "certs",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: certSecretName,
+					},
+				},
+			},
+		}
+		desired.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{
+			{
+				Name:      "certs",
+				MountPath: "/certs",
+				ReadOnly:  true,
+			},
+		}
+	}
+
 	changed, err := resource.Resource(resource.Options{
 		Name:        "deployment/" + lookup.String(),
 		Log:         func(v ...any) { logger.Info(fmt.Sprint(v...)) },
@@ -256,26 +277,29 @@ func (r *AquaductTunnelReconciler) reconcileDeploymentForBastion(ctx context.Con
 		Create: func() error {
 			logger.Info("Creating Deployment", "Deployment", lookup)
 			if err := r.Create(ctx, desired); err != nil {
+				r.EventRecorder.Event(&at, corev1.EventTypeWarning, "FailedCreate", fmt.Sprintf("Failed to create Deployment %s: %v", lookup.String(), err))
 				return err
 			}
-			logger.Info("Setting controller reference")
-			if err := ctrl.SetControllerReference(&at, desired, r.Scheme); err != nil {
-				return err
-			}
+			r.EventRecorder.Event(&at, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created Deployment %s", lookup.String()))
 			return nil
 		},
 		Update: func() error {
 			logger.Info("Updating Deployment", "Deployment", lookup)
 			if err := r.Update(ctx, desired); err != nil {
+				r.EventRecorder.Event(&at, corev1.EventTypeWarning, "FailedUpdate", fmt.Sprintf("Failed to update Deployment %s: %v", lookup.String(), err))
 				return err
 			}
-			logger.Info("Setting controller reference")
-			if err := ctrl.SetControllerReference(&at, desired, r.Scheme); err != nil {
-				return err
-			}
+			r.EventRecorder.Event(&at, corev1.EventTypeNormal, "Updated", fmt.Sprintf("Updated Deployment %s", lookup.String()))
 			return nil
 		},
-		Delete: func() error { return r.Delete(ctx, desired) },
+		Delete: func() error {
+			if err := r.Delete(ctx, desired); err != nil {
+				r.EventRecorder.Event(&at, corev1.EventTypeWarning, "FailedDelete", fmt.Sprintf("Failed to delete Deployment %s: %v", lookup.String(), err))
+				return err
+			}
+			r.EventRecorder.Event(&at, corev1.EventTypeNormal, "Deleted", fmt.Sprintf("Deleted Deployment %s", lookup.String()))
+			return nil
+		},
 	})
 	if err != nil && changed {
 		return "", err
@@ -303,7 +327,7 @@ func (r *AquaductTunnelReconciler) reconcileDeploymentForBastion(ctx context.Con
 }
 
 func buildTunnelCommand(src, dst, token, bastionIP string) []string {
-	// Build command matching CLI: aquaduct tunnel --token=<token> --host frp://<bastionIP>:<port> <src> <dst>
+	// Build command matching CLI: aquaduct tunnel --token=<token> --host frp://<bastionIP>:<port> [--cert-path /certs/tls.crt --key-path /certs/tls.key] <src> <dst>
 	cmd := []string{"aquaduct", "tunnel"}
 	if token != "" {
 		cmd = append(cmd, fmt.Sprintf("--token=%s", token))
@@ -312,14 +336,33 @@ func buildTunnelCommand(src, dst, token, bastionIP string) []string {
 	if bastionIP != "" {
 		cmd = append(cmd, fmt.Sprintf("--host=frp://%s:%d", bastionIP, frpsControlPort))
 	}
+	// Add cert flags if dst is HTTPS
+	if strings.HasPrefix(dst, "https://") {
+		cmd = append(cmd, "--cert-path=/certs/tls.crt", "--key-path=/certs/tls.key")
+	}
 	// Append src and dst as separate args
 	cmd = append(cmd, src, dst)
 	return cmd
 }
 
 func (r *AquaductTunnelReconciler) checkCertificate(ctx context.Context, at *aquaductv1alpha1.AquaductTunnel, logger logr.Logger) (string, error) {
-	// Simplified heuristic: look for a cert named <tunnel-name>-tls in certNamespace.
-	certLookup := types.NamespacedName{Name: at.Name + "-tls", Namespace: certNamespace}
+	// Extract domain from dst URL
+	var domain string
+	if after, found := strings.CutPrefix(at.Spec.Dst, "https://"); found {
+		domain = after
+	} else if after, found := strings.CutPrefix(at.Spec.Dst, "http://"); found {
+		domain = after
+	} else {
+		// Not a URL, assume it's a domain
+		domain = at.Spec.Dst
+	}
+	// Remove port if present
+	if colonIndex := strings.Index(domain, ":"); colonIndex != -1 {
+		domain = domain[:colonIndex]
+	}
+	// Replace dots with dashes for cert name
+	certName := strings.ReplaceAll(domain, ".", "-") + "-tls"
+	certLookup := types.NamespacedName{Name: certName, Namespace: certNamespace}
 	observed := &certmanager.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      certLookup.Name,
@@ -351,6 +394,7 @@ func (r *AquaductTunnelReconciler) checkCertificate(ctx context.Context, at *aqu
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *AquaductTunnelReconciler) SetupWithManager(mgr manager.Manager) error {
+	r.EventRecorder = mgr.GetEventRecorderFor("aquaducttunnel-controller")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aquaductv1alpha1.AquaductTunnel{}).
 		Owns(&appsv1.Deployment{}).

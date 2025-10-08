@@ -57,7 +57,7 @@ spec:
       containers:
         - name: aquaduct
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          imagePullPolicy: Always
           args: ["operator"]
           env:
             - name: CLOUDFLARE_API_TOKEN

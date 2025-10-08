@@ -8,7 +8,7 @@ import (
 type AquaductTunnelSpec struct {
 	// BastionNames specifies which AquaductBastion resources the tunnel deployments should connect to for load balancing.
 	// If empty, the tunnel will be deployed to all AquaductBastions.
-	BastionNames []string `json:"bastionNames"`
+	BastionNames []string `json:"bastionNames,omitempty"`
 	Src          string   `json:"src"`
 	Dst          string   `json:"dst"`
 }

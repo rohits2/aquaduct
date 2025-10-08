@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -51,7 +52,7 @@ var _ = BeforeSuite(func() {
 			}
 			return "/home/rohit/.local/share/kubebuilder-envtest/k8s/1.29.0-linux-amd64"
 		}(),
-		CRDDirectoryPaths:     []string{filepath.Join(filepath.Dir(filename), "..", "..", "api", "v1alpha1")},
+		CRDDirectoryPaths:     []string{filepath.Join(filepath.Dir(filename), "..", "..", "charts", "aquaduct", "templates", "crds")},
 		ErrorIfCRDPathMissing: true,
 	}
 
@@ -90,6 +91,12 @@ var _ = BeforeSuite(func() {
 		Scheme: k8sManager.GetScheme(),
 	}).SetupWithManager(k8sManager)
 	Expect(err).ToNot(HaveOccurred())
+
+	k8sClient.Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "aquaduct-system",
+		},
+	})
 
 	go func() {
 		defer GinkgoRecover()

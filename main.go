@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"os"
@@ -230,26 +232,37 @@ var probeCmd = &cobra.Command{
 		isAccessible, err := probe.CheckAccessibility(publicServerURL)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error checking accessibility: %v\n", err)
-			os.Exit(1)
 			// Don't exit, just report the error
 		}
 
 		if isAccessible {
 			fmt.Printf("Successfully accessed probe server at %s\n", publicServerURL)
+			if createHostName != "" {
+				createAquaductBastion(publicIP)
+			}
 		} else {
 			fmt.Printf("Could not access probe server at %s. It might be behind a NAT or firewall.\n", publicServerURL)
 		}
 
-		if createHostName == "" {
-			fmt.Println("Probing for public IPv4 address.")
-		} else {
-			createAquaductBastion(publicIP, createHostName)
-		}
 	},
 }
 
-func createAquaductBastion(publicIP, name string) {
-	fmt.Printf("Probing for public IPv4 address. Create host with name: %s\n", createHostName)
+func generateRandomToken() string {
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		panic(err) // Should not happen
+	}
+	return hex.EncodeToString(bytes)
+}
+
+func createAquaductBastion(publicIP string) {
+	fmt.Printf("Create host with name: %s\n", createHostName)
+
+	// Get current namespace
+	namespace := "default" // fallback
+	if data, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		namespace = strings.TrimSpace(string(data))
+	}
 
 	// Set up scheme for Kubernetes client
 	scheme := runtime.NewScheme()
@@ -276,10 +289,11 @@ func createAquaductBastion(publicIP, name string) {
 	bastion := &aquaductv1alpha1.AquaductBastion{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      createHostName,
-			Namespace: "default",
+			Namespace: namespace,
 		},
 		Spec: aquaductv1alpha1.AquaductBastionSpec{
 			PublicIP: publicIP,
+			Token:    generateRandomToken(),
 		},
 	}
 

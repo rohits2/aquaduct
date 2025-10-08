@@ -10,7 +10,8 @@
       "trust": true,
       "alwaysAllow": [
         "go_workspace",
-        "go_diagnostics"
+        "go_diagnostics",
+        "go_package_api"
       ]
     },
     "kubernetes": {

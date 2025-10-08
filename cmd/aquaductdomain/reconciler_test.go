@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	certmanager "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aquaductv1alpha1 "aquaduct.dev/aquaduct/api/v1alpha1"
 )
@@ -35,13 +36,20 @@ var _ = Describe("AquaductDomain controller", func() {
 		By("Creating a Cloudflare API Token Secret")
 		cloudflareSecret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "aquaduct-creds",
-				Namespace: AquaductDomainNamespace,
+				Name:      "aquaduct-secrets",
+				Namespace: "aquaduct-system",
 			},
 			StringData: map[string]string{
-				"token": "test-cloudflare-token",
+				"CLOUDFLARE_API_TOKEN": "test-cloudflare-token",
+				"LETSENCRYPT_EMAIL":    "test@example.com",
 			},
 		}
+		// Delete if exists
+		_ = k8sClient.Delete(ctx, cloudflareSecret)
+		Eventually(func() bool {
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: "aquaduct-secrets", Namespace: "aquaduct-system"}, &corev1.Secret{})
+			return k8serrors.IsNotFound(err)
+		}, timeout, interval).Should(BeTrue())
 		Expect(k8sClient.Create(ctx, cloudflareSecret)).Should(Succeed())
 	})
 
@@ -49,7 +57,7 @@ var _ = Describe("AquaductDomain controller", func() {
 		By("Cleaning up the Cloudflare API Token Secret")
 		cloudflareSecret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "aquaduct-creds",
+				Name:      "aquaduct-secrets",
 				Namespace: AquaductDomainNamespace,
 			},
 		}
@@ -139,7 +147,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image).Should(Equal("ghcr.io/rohits2/aquaduct"))
 			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command[2]).Should(Equal("aquaduct ddns sync example.com 192.0.2.1 192.0.2.2"))
 			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].Name).Should(Equal("CLOUDFLARE_API_TOKEN"))
-			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef.Name).Should(Equal("aquaduct-creds"))
+			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef.Name).Should(Equal("aquaduct-secrets"))
 
 			// Verify Issuer was created in aquaduct-system with expected name so TLS Certificates can be issued.
 			issuerLookupKey := types.NamespacedName{Name: "cloudflare-issuer", Namespace: "aquaduct-system"}
@@ -301,8 +309,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			}, timeout, interval).Should(BeTrue())
 		})
 
-		/*
-			It("Should report CronJob failures in AquaductDomain status", func() {
+		It("Should report CronJob failures in AquaductDomain status", func() {
 				ctx := ctx
 
 				By("Creating an AquaductDomain")
@@ -391,12 +398,12 @@ var _ = Describe("AquaductDomain controller", func() {
 				Expect(createdJob.Status.Conditions[0].Type).Should(Equal(batchv1.JobFailed))
 				Expect(createdJob.Status.Conditions[0].Status).Should(Equal(corev1.ConditionTrue))
 
-				// Trigger a reconcile by updating the AquaductDomain
-				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)).Should(Succeed())
-				if aquaductDomain.Annotations == nil {
-					aquaductDomain.Annotations = make(map[string]string)
+				// Trigger reconcile by updating the AquaductDomain
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(aquaductDomain), aquaductDomain)).Should(Succeed())
+				if aquaductDomain.Labels == nil {
+					aquaductDomain.Labels = make(map[string]string)
 				}
-				aquaductDomain.Annotations["test-trigger"] = "1"
+				aquaductDomain.Labels["test-trigger"] = "1"
 				Expect(k8sClient.Update(ctx, aquaductDomain)).Should(Succeed())
 
 				By("Checking that AquaductDomain status reports the failure")
@@ -414,7 +421,7 @@ var _ = Describe("AquaductDomain controller", func() {
 					err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
 					return k8serrors.IsNotFound(err)
 				}, timeout, interval).Should(BeTrue())
-			})*/
+			})
 
 		It("Should successfully delete a CronJob when AquaductDomain is deleted", func() {
 			By("Creating an AquaductDomain for deletion test")

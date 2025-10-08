@@ -17,7 +17,7 @@ import (
 var _ = Describe("AquaductTunnel controller", func() {
 	const (
 		TunnelName      = "test-tunnel"
-		Namespace       = "default"
+		Namespace       = "aquaduct-system"
 		Timeout         = time.Second * 10
 		Interval        = time.Millisecond * 250
 	)
@@ -28,7 +28,7 @@ var _ = Describe("AquaductTunnel controller", func() {
 			b1 := &aquaductv1alpha1.AquaductBastion{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "b1",
-					Namespace: Namespace,
+					Namespace: "aquaduct-system",
 				},
 				Spec: aquaductv1alpha1.AquaductBastionSpec{
 					PublicIP: "192.0.2.11",
@@ -40,7 +40,7 @@ var _ = Describe("AquaductTunnel controller", func() {
 			b2 := &aquaductv1alpha1.AquaductBastion{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "b2",
-					Namespace: Namespace,
+					Namespace: "aquaduct-system",
 				},
 				Spec: aquaductv1alpha1.AquaductBastionSpec{
 					PublicIP: "192.0.2.12",
@@ -69,14 +69,14 @@ var _ = Describe("AquaductTunnel controller", func() {
 
 			By("Checking deployments are created for each bastion")
 			deployB1 := &appsv1.Deployment{}
-			deployB1Lookup := types.NamespacedName{Name: fmt.Sprintf("%s-%s-tunnel", TunnelName, "b1"), Namespace: Namespace}
+			deployB1Lookup := types.NamespacedName{Name: fmt.Sprintf("%s-%s", TunnelName, "b1"), Namespace: "aquaduct-system"}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, deployB1Lookup, deployB1)
 				return err == nil
 			}, Timeout, Interval).Should(BeTrue())
 
 			deployB2 := &appsv1.Deployment{}
-			deployB2Lookup := types.NamespacedName{Name: fmt.Sprintf("%s-%s-tunnel", TunnelName, "b2"), Namespace: Namespace}
+			deployB2Lookup := types.NamespacedName{Name: fmt.Sprintf("%s-%s", TunnelName, "b2"), Namespace: "aquaduct-system"}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, deployB2Lookup, deployB2)
 				return err == nil

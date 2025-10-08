@@ -52,7 +52,7 @@ var _ = BeforeSuite(func() {
 	By("bootstrapping test environment")
 	_, filename, _, _ := runtime.Caller(0)
 	// Prepare envtest CRD paths. Include our API CRDs and cert-manager CRDs downloaded into a temp dir.
-	apiCRDPath := filepath.Join(filepath.Dir(filename), "..", "..", "api", "v1alpha1")
+	apiCRDPath := filepath.Join(filepath.Dir(filename), "..", "..", "charts", "aquaduct", "templates", "crds")
 
 	// Download cert-manager CRD manifest into a temp file so envtest can install it.
 	var tmpDir string

@@ -33,15 +33,15 @@ generate:
 # Generate CRDs and RBAC
 manifests:
 	@echo "Generating CRDs and RBAC..."
-	@~/go/bin/controller-gen crd rbac:roleName=controller-role paths="./..." output:crd:artifacts:config=charts/aquaduct/templates/ output:rbac:artifacts:config=charts/aquaduct/templates/
+	@~/go/bin/controller-gen crd rbac:roleName=controller-role paths="./..." output:crd:artifacts:config=charts/aquaduct/templates/crds/ output:rbac:artifacts:config=charts/aquaduct/templates/
 
 # Release pipeline: build the image and push to the registry specified by IMAGE:TAG
 # Usage:
 #   make release            # builds and pushes $(IMAGE):$(TAG)
 #   make IMAGE=... TAG=... release
-release: push generate
+release: push generate unit
 	@echo "Deploying with Helm..."
-	@helm upgrade --install aquaduct ./charts/aquaduct --namespace aquaduct-system --create-namespace --values charts/aquaduct/values.yaml --wait --timeout 3m --debug --set-string secrets.cloudflareApiToken="${CLOUDFLARE_API_TOKEN}" --set-string secrets.letsencryptEmail="${LETSENCRYPT_EMAIL}" && kubectl get all -n aquaduct-system -o wide
+	@helm upgrade --install aquaduct ./charts/aquaduct --namespace aquaduct-system --create-namespace --values charts/aquaduct/values.yaml --wait --timeout 3m --set-string secrets.cloudflareApiToken="${CLOUDFLARE_API_TOKEN}" --set-string secrets.letsencryptEmail="${LETSENCRYPT_EMAIL}" && kubectl get all -n aquaduct-system -o wide
 
 build:
 	@echo "Building docker image $(IMAGE):$(TAG)..."

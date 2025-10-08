@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 
 	cmacme "github.com/cert-manager/cert-manager/pkg/apis/acme/v1"
 	certmanager "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -41,27 +42,27 @@ import (
 
 const cronSchedule = "0 */3 * * *"
 const ddnsImage = "ghcr.io/rohits2/aquaduct"
-const cloudflareSecretName = "aquaduct-creds"
+const cloudflareSecretName = "aquaduct-secrets"
 const issuerNamespace = "aquaduct-system"
 const issuerName = "cloudflare-issuer"
 
 // AquaductDomainReconciler reconciles an AquaductDomain object
 type AquaductDomainReconciler struct {
 	client.Client
-	Scheme *k8sruntime.Scheme
+	Scheme        *k8sruntime.Scheme
+	EventRecorder record.EventRecorder
 }
 
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductdomains,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductdomains/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=batch,resources=cronjobs/status,verbs=get
+//+kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
+//+kubebuilder:rbac:groups=batch,resources=jobs/status,verbs=get
 //+kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
-func readEmail() string {
-	return "email"
-}
 
 func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	logger := log.FromContext(ctx).WithValues("AquaductDomain", req.NamespacedName)
@@ -136,7 +137,7 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 				return err
 			}
 			desiredAd.Status.ResolvedIPs = resolvedIPs
-			// Status already set on desiredAd.Status above; just update status subresource.
+			desiredAd.Status.LastCronJobFailure = lastFailure
 			if err := r.Status().Update(ctx, desiredAd); err != nil {
 				return err
 			}
@@ -186,8 +187,10 @@ func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, reso
 		Create: func() error {
 			logger.Info("Creating CronJob")
 			if err := r.Create(ctx, desiredCron); err != nil {
+				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedCreate", fmt.Sprintf("Failed to create CronJob %s: %v", cronLookup.String(), err))
 				return err
 			}
+			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created CronJob %s", cronLookup.String()))
 			logger.Info("Setting controller reference")
 			if err := ctrl.SetControllerReference(&ad, desiredCron, r.Scheme); err != nil {
 				return err
@@ -197,15 +200,24 @@ func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, reso
 		Update: func() error {
 			logger.Info("Updating CronJob")
 			if err := r.Update(ctx, desiredCron); err != nil {
+				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedUpdate", fmt.Sprintf("Failed to update CronJob %s: %v", cronLookup.String(), err))
 				return err
 			}
+			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Updated", fmt.Sprintf("Updated CronJob %s", cronLookup.String()))
 			logger.Info("Setting controller reference")
 			if err := ctrl.SetControllerReference(&ad, desiredCron, r.Scheme); err != nil {
 				return err
 			}
 			return nil
 		},
-		Delete: func() error { return r.Delete(ctx, desiredCron) },
+		Delete: func() error {
+			if err := r.Delete(ctx, desiredCron); err != nil {
+				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedDelete", fmt.Sprintf("Failed to delete CronJob %s: %v", cronLookup.String(), err))
+				return err
+			}
+			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Deleted", fmt.Sprintf("Deleted CronJob %s", cronLookup.String()))
+			return nil
+		},
 	})
 	if err != nil && changed {
 		return nil, err
@@ -249,9 +261,30 @@ func reconcileCertificate(ctx context.Context, ad aquaductv1alpha1.AquaductDomai
 		Exists:      func() bool { return certExists },
 		ShouldExist: func() bool { return ad.GetDeletionTimestamp() == nil },
 		IsUpToDate:  func() bool { return reflect.DeepEqual(observedCert.Spec, desiredCert.Spec) },
-		Create:      func() error { return r.Create(ctx, desiredCert) },
-		Update:      func() error { return r.Update(ctx, desiredCert) },
-		Delete:      func() error { return r.Delete(ctx, observedCert) },
+		Create: func() error {
+			if err := r.Create(ctx, desiredCert); err != nil {
+				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedCreate", fmt.Sprintf("Failed to create Certificate %s: %v", certLookup.String(), err))
+				return err
+			}
+			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created Certificate %s", certLookup.String()))
+			return nil
+		},
+		Update: func() error {
+			if err := r.Update(ctx, desiredCert); err != nil {
+				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedUpdate", fmt.Sprintf("Failed to update Certificate %s: %v", certLookup.String(), err))
+				return err
+			}
+			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Updated", fmt.Sprintf("Updated Certificate %s", certLookup.String()))
+			return nil
+		},
+		Delete: func() error {
+			if err := r.Delete(ctx, observedCert); err != nil {
+				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedDelete", fmt.Sprintf("Failed to delete Certificate %s: %v", certLookup.String(), err))
+				return err
+			}
+			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Deleted", fmt.Sprintf("Deleted Certificate %s", certLookup.String()))
+			return nil
+		},
 	})
 	if err != nil && changed {
 		return err
@@ -281,17 +314,32 @@ func reconcileIssuer(ctx context.Context, r *AquaductDomainReconciler, logger lo
 	} else {
 		issuerExists = true
 	}
+	// Read email from secret
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Name: cloudflareSecretName, Namespace: issuerNamespace}, secret); err != nil {
+		logger.Error(err, "failed to get secret for email")
+		return err
+	}
+	emailBytes, ok := secret.Data["LETSENCRYPT_EMAIL"]
+	if !ok {
+		logger.Error(nil, "LETSENCRYPT_EMAIL not found in secret")
+		return fmt.Errorf("LETSENCRYPT_EMAIL not found in secret")
+	}
+	email := string(emailBytes)
+
 	// Create a minimal Issuer object. Tests only check presence by name.
 	desiredIssuer := observedIssuer.DeepCopy()
-	desiredIssuer.ObjectMeta = metav1.ObjectMeta{
-		Name:      issuerName,
-		Namespace: issuerNamespace,
-	}
 	desiredIssuer.Spec = certmanager.IssuerSpec{
 		IssuerConfig: certmanager.IssuerConfig{
 			ACME: &cmacme.ACMEIssuer{
 				Server: "https://acme-v02.api.letsencrypt.org/directory",
-				Email:  readEmail(),
+				Email:  email,
+				PrivateKey: cmmeta.SecretKeySelector{
+					LocalObjectReference: cmmeta.LocalObjectReference{
+						Name: issuerName + "-account-key",
+					},
+					Key: "tls.key",
+				},
 				Solvers: []cmacme.ACMEChallengeSolver{
 					{
 						DNS01: &cmacme.ACMEChallengeSolverDNS01{
@@ -320,8 +368,18 @@ func reconcileIssuer(ctx context.Context, r *AquaductDomainReconciler, logger lo
 		IsUpToDate: func() bool {
 			return reflect.DeepEqual(desiredIssuer.Spec, observedIssuer.Spec)
 		},
-		Create: func() error { return r.Create(ctx, desiredIssuer) },
-		Update: func() error { return r.Update(ctx, desiredIssuer) },
+		Create: func() error {
+			if err := r.Create(ctx, desiredIssuer); err != nil {
+				return err
+			}
+			return nil
+		},
+		Update: func() error {
+			if err := r.Update(ctx, desiredIssuer); err != nil {
+				return err
+			}
+			return nil
+		},
 		Delete: func() error { return nil },
 	})
 	if err != nil && changed {
@@ -344,7 +402,7 @@ func desiredCronJobSpec(ad *aquaductv1alpha1.AquaductDomain, ips []string) batch
 				ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
 						LocalObjectReference: corev1.LocalObjectReference{Name: cloudflareSecretName},
-						Key:                  "token",
+						Key:                  "CLOUDFLARE_API_TOKEN",
 					},
 				},
 			},
@@ -428,7 +486,6 @@ func getLastCronJobFailure(ctx context.Context, cronJob *batchv1.CronJob, r *Aqu
 				break
 			}
 		}
-		logger.Info("Checking job", "name", job.Name, "owned", isOwned)
 		if !isOwned {
 			continue
 		}
@@ -447,6 +504,7 @@ func getLastCronJobFailure(ctx context.Context, cronJob *batchv1.CronJob, r *Aqu
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *AquaductDomainReconciler) SetupWithManager(mgr manager.Manager) error {
+	r.EventRecorder = mgr.GetEventRecorderFor("aquaductdomain-controller")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aquaductv1alpha1.AquaductDomain{}).
 		Owns(&batchv1.CronJob{}).

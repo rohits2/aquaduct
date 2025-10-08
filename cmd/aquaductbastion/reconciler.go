@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,42 +39,39 @@ const frpHTTPSPort = 443
 // AquaductBastionReconciler reconciles an AquaductBastion object
 type AquaductBastionReconciler struct {
 	client.Client
-	Scheme *k8sruntime.Scheme
+	Scheme        *k8sruntime.Scheme
+	EventRecorder record.EventRecorder
 }
 
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductbastions,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductbastions/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductbastions/finalizers,verbs=update
+//+kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=deployments/status,verbs=get
-//+kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=batch,resources=cronjobs;jobs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+//+kubebuilder:rbac:groups="",resources=events,verbs=create;patch;update
 
 func (r *AquaductBastionReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	logger := log.FromContext(ctx).WithValues("AquaductBastion", req.NamespacedName)
 	logger.Info("Reconciling AquaductBastion")
 
+	r.EnsureProbeCronJobs(ctx, logger)
+
 	observed := &aquaductv1alpha1.AquaductBastion{}
 	if err := r.Get(ctx, req.NamespacedName, observed); err != nil {
 		if k8serrors.IsNotFound(err) {
 			logger.Info("AquaductBastion not found; might have been deleted")
-			// Even if the CR was deleted, ensure the probe DaemonSet is cleaned up by other logic if needed.
 			return reconcile.Result{}, nil
 		}
 		logger.Error(err, "failed to fetch AquaductBastion")
 		return reconcile.Result{}, err
 	}
 
-	// Ensure probe CronJobs exist for each node.
-	if err := ensureProbeCronJobs(ctx, *observed, r, logger); err != nil {
-		logger.Error(err, "failed to ensure probe CronJobs")
-		// don't block reconciliation forever; requeue so we can retry later.
-		return reconcile.Result{Requeue: true}, err
-	}
-
 	// Reconcile Deployment resource for this bastion.
-	deployStatus, err := reconcileDeployment(ctx, *observed, r, logger)
+	deployStatus, err := reconcileDeployment(ctx, r, observed, logger)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -125,15 +122,15 @@ func (r *AquaductBastionReconciler) Reconcile(ctx context.Context, req reconcile
 	return reconcile.Result{}, nil
 }
 
-func reconcileDeployment(ctx context.Context, b aquaductv1alpha1.AquaductBastion, r *AquaductBastionReconciler, logger logr.Logger) (string, error) {
+func reconcileDeployment(ctx context.Context, r *AquaductBastionReconciler, b *aquaductv1alpha1.AquaductBastion, logger logr.Logger) (string, error) {
 	name := b.Name + "-frps-host"
-	lookup := types.NamespacedName{Name: name, Namespace: b.Namespace}
+	lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
 	deployExists := true
 
 	observed := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
-			Namespace: b.Namespace,
+			Namespace: "aquaduct-system",
 		},
 	}
 	if err := r.Get(ctx, lookup, observed); err != nil {
@@ -152,12 +149,13 @@ func reconcileDeployment(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 	desired := observed.DeepCopy()
 	desired.ObjectMeta = metav1.ObjectMeta{
 		Name:      name,
-		Namespace: b.Namespace,
+		Namespace: "aquaduct-system",
 		Labels: map[string]string{
 			"app":              "aquaduct",
 			"aquaduct_bastion": b.Name,
 		},
 	}
+	nodeName := b.Name
 	desired.Spec = appsv1.DeploymentSpec{
 		Replicas: int32Ptr(1),
 		Selector: &metav1.LabelSelector{
@@ -174,6 +172,9 @@ func reconcileDeployment(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 				},
 			},
 			Spec: corev1.PodSpec{
+				NodeSelector: map[string]string{
+					"kubernetes.io/hostname": nodeName,
+				},
 				HostNetwork: true,
 				Containers: []corev1.Container{
 					{
@@ -220,26 +221,29 @@ func reconcileDeployment(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 		Create: func() error {
 			logger.Info("Creating Deployment")
 			if err := r.Create(ctx, desired); err != nil {
+				r.EventRecorder.Event(b, corev1.EventTypeWarning, "FailedCreate", fmt.Sprintf("Failed to create Deployment %s: %v", lookup.String(), err))
 				return err
 			}
-			logger.Info("Setting controller reference")
-			if err := ctrl.SetControllerReference(&b, desired, r.Scheme); err != nil {
-				return err
-			}
+			r.EventRecorder.Event(b, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created Deployment %s", lookup.String()))
 			return nil
 		},
 		Update: func() error {
 			logger.Info("Updating Deployment")
 			if err := r.Update(ctx, desired); err != nil {
+				r.EventRecorder.Event(b, corev1.EventTypeWarning, "FailedUpdate", fmt.Sprintf("Failed to update Deployment %s: %v", lookup.String(), err))
 				return err
 			}
-			logger.Info("Setting controller reference")
-			if err := ctrl.SetControllerReference(&b, desired, r.Scheme); err != nil {
-				return err
-			}
+			r.EventRecorder.Event(b, corev1.EventTypeNormal, "Updated", fmt.Sprintf("Updated Deployment %s", lookup.String()))
 			return nil
 		},
-		Delete: func() error { return r.Delete(ctx, desired) },
+		Delete: func() error {
+			if err := r.Delete(ctx, desired); err != nil {
+				r.EventRecorder.Event(b, corev1.EventTypeWarning, "FailedDelete", fmt.Sprintf("Failed to delete Deployment %s: %v", lookup.String(), err))
+				return err
+			}
+			r.EventRecorder.Event(b, corev1.EventTypeNormal, "Deleted", fmt.Sprintf("Deleted Deployment %s", lookup.String()))
+			return nil
+		},
 	})
 	if err != nil && changed {
 		return "", err
@@ -268,7 +272,7 @@ func reconcileDeployment(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 }
 
 // ensureProbeCronJobs ensures CronJobs running the probe exist for each node.
-func ensureProbeCronJobs(ctx context.Context, b aquaductv1alpha1.AquaductBastion, r *AquaductBastionReconciler, logger logr.Logger) error {
+func (r *AquaductBastionReconciler) EnsureProbeCronJobs(ctx context.Context, logger logr.Logger) error {
 	nodeList := &corev1.NodeList{}
 	if err := r.List(ctx, nodeList); err != nil {
 		logger.Error(err, "failed to list nodes")
@@ -277,13 +281,13 @@ func ensureProbeCronJobs(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 
 	for _, node := range nodeList.Items {
 		name := "probe-cronjob-" + node.Name
-		lookup := types.NamespacedName{Name: name, Namespace: b.Namespace}
+		lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
 		cjExists := true
 
 		observed := &batchv1.CronJob{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
-				Namespace: b.Namespace,
+				Namespace: "aquaduct-system",
 			},
 		}
 		if err := r.Get(ctx, lookup, observed); err != nil {
@@ -301,17 +305,20 @@ func ensureProbeCronJobs(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 		desired := observed.DeepCopy()
 		desired.ObjectMeta = metav1.ObjectMeta{
 			Name:      name,
-			Namespace: b.Namespace,
+			Namespace: "aquaduct-system",
 			Labels: map[string]string{
 				"app": "aquaduct-probe",
 			},
 		}
 		desired.Spec = batchv1.CronJobSpec{
-			Schedule: "*/5 * * * *",
+			Schedule: "0 */3 * * *",
 			JobTemplate: batchv1.JobTemplateSpec{
 				Spec: batchv1.JobSpec{
+					TTLSecondsAfterFinished: int32Ptr(0),
 					Template: corev1.PodTemplateSpec{
 						Spec: corev1.PodSpec{
+							ServiceAccountName: "aquaduct-controller",
+							HostNetwork:        true,
 							NodeSelector: map[string]string{
 								"kubernetes.io/hostname": node.Name,
 							},
@@ -319,10 +326,10 @@ func ensureProbeCronJobs(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 								{
 									Name:    "aquaduct-probe",
 									Image:   frpHostImage,
-									Command: []string{"aquaduct", "probe", "--port", "0", "--create-host", "aquaduct-bastion-" + node.Name},
+									Command: []string{"aquaduct", "probe", "--port", "0", "--create-host", node.Name},
 								},
 							},
-							RestartPolicy: corev1.RestartPolicyOnFailure,
+							RestartPolicy: corev1.RestartPolicyNever,
 						},
 					},
 				},
@@ -333,11 +340,27 @@ func ensureProbeCronJobs(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 			Name:        "cronjob/" + lookup.String(),
 			Log:         func(v ...any) { logger.Info(fmt.Sprint(v...)) },
 			Exists:      func() bool { return cjExists },
-			ShouldExist: func() bool { return b.GetDeletionTimestamp() == nil },
+			ShouldExist: func() bool { return true },
 			IsUpToDate:  func() bool { return reflect.DeepEqual(desired.Spec, observed.Spec) },
 			Create: func() error {
 				logger.Info("Creating CronJob for probe", "node", node.Name)
-				return r.Create(ctx, desired)
+				if err := r.Create(ctx, desired); err != nil {
+					return err
+				}
+				// Create initial Job
+				jobName := "probe-job-" + node.Name
+				job := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      jobName,
+						Namespace: "aquaduct-system",
+						Labels: map[string]string{
+							"app": "aquaduct-probe",
+						},
+					},
+					Spec: desired.Spec.JobTemplate.Spec,
+				}
+				logger.Info("Creating initial Job for probe", "node", node.Name, "job", jobName)
+				return r.Create(ctx, job)
 			},
 			Update: func() error {
 				logger.Info("Updating CronJob for probe", "node", node.Name)
@@ -353,13 +376,14 @@ func ensureProbeCronJobs(ctx context.Context, b aquaductv1alpha1.AquaductBastion
 	return nil
 }
 
-
 // SetupWithManager sets up the controller with the Manager.
 func (r *AquaductBastionReconciler) SetupWithManager(mgr manager.Manager) error {
+	r.EventRecorder = mgr.GetEventRecorderFor("aquaductbastion-controller")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aquaductv1alpha1.AquaductBastion{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&batchv1.CronJob{}).
+		Owns(&batchv1.Job{}).
 		Complete(r)
 }
 

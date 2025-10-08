@@ -19,7 +19,7 @@ var _ = Describe("AquaductBastion controller", func() {
 	// Define utility constants for object names and testing timeouts/durations and intervals.
 	const (
 		AquaductBastionName      = "test-bastion"
-		AquaductBastionNamespace = "default"
+		AquaductBastionNamespace = "aquaduct-system"
 		DeploymentName           = AquaductBastionName + "-frps-host"
 
 		timeout  = time.Second * 10
