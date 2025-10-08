@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -14,13 +16,14 @@ import (
 	"aquaduct.dev/aquaduct/cmd/aquaductbastion"
 	"aquaduct.dev/aquaduct/cmd/aquaductdomain"
 )
-
 var ( // Scheme for the operator
 	scheme = k8sruntime.NewScheme()
 )
 
 func init() {
 	_ = aquaductv1alpha1.SchemeBuilder.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 }
 
 func RunOperator() {

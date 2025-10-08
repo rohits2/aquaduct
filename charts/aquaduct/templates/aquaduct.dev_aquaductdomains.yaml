@@ -55,6 +55,11 @@ spec:
           status:
             description: AquaductDomainStatus defines the observed state of AquaductDomain
             properties:
+              lastCronJobFailure:
+                description: LastCronJobFailure is the time of the last failed DNS
+                  update CronJob.
+                format: date-time
+                type: string
               resolvedIP:
                 description: ResolvedIP is the IP address that the domain currently
                   resolves to.

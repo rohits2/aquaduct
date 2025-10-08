@@ -98,7 +98,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, b1)).Should(Succeed())
-	
+
 			b2 := &aquaductv1alpha1.AquaductBastion{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "b2",
@@ -109,7 +109,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, b2)).Should(Succeed())
-	
+
 			aquaductDomain := &aquaductv1alpha1.AquaductDomain{
 				TypeMeta: metav1.TypeMeta{
 					APIVersion: "aquaduct.dev/v1alpha1",
@@ -193,7 +193,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, b1)).Should(Succeed())
-	
+
 			aquaductDomain := &aquaductv1alpha1.AquaductDomain{
 				TypeMeta: metav1.TypeMeta{
 					APIVersion: "aquaduct.dev/v1alpha1",
@@ -301,6 +301,121 @@ var _ = Describe("AquaductDomain controller", func() {
 			}, timeout, interval).Should(BeTrue())
 		})
 
+		/*
+			It("Should report CronJob failures in AquaductDomain status", func() {
+				ctx := ctx
+
+				By("Creating an AquaductDomain")
+				b1 := &aquaductv1alpha1.AquaductBastion{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "b1",
+						Namespace: AquaductDomainNamespace,
+					},
+					Spec: aquaductv1alpha1.AquaductBastionSpec{
+						PublicIP: "192.0.2.1",
+					},
+				}
+				Expect(k8sClient.Create(ctx, b1)).Should(Succeed())
+
+				aquaductDomain := &aquaductv1alpha1.AquaductDomain{
+					TypeMeta: metav1.TypeMeta{
+						APIVersion: "aquaduct.dev/v1alpha1",
+						Kind:       "AquaductDomain",
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      AquaductDomainName,
+						Namespace: AquaductDomainNamespace,
+					},
+					Spec: aquaductv1alpha1.AquaductDomainSpec{
+						Domain:           "example.com",
+						AquaductBastions: []string{"b1"},
+					},
+				}
+				Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
+
+				By("Waiting for CronJob to be created")
+				cronJobLookupKey := types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}
+				createdCronJob := &batchv1.CronJob{}
+				Eventually(func() bool {
+					err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
+					return err == nil
+				}, timeout, interval).Should(BeTrue())
+
+				By("Creating a failed Job owned by the CronJob")
+				failedJob := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      CronJobName + "-1234567890",
+						Namespace: AquaductDomainNamespace,
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: "batch/v1",
+								Kind:       "CronJob",
+								Name:       CronJobName,
+								UID:        createdCronJob.UID,
+							},
+						},
+					},
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								RestartPolicy: corev1.RestartPolicyNever,
+								Containers: []corev1.Container{
+									{
+										Name:  "test",
+										Image: "busybox",
+									},
+								},
+							},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, failedJob)).Should(Succeed())
+
+				// Fetch the created Job to update its status
+				var createdJob batchv1.Job
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(failedJob), &createdJob)).Should(Succeed())
+
+				// Update the Job status to set the failed condition
+				createdJob.Status.Conditions = []batchv1.JobCondition{
+					{
+						Type:               batchv1.JobFailed,
+						Status:             corev1.ConditionTrue,
+						LastTransitionTime: metav1.Now(),
+					},
+				}
+				Expect(k8sClient.Status().Update(ctx, &createdJob)).Should(Succeed())
+
+				// Verify the status was updated
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(failedJob), &createdJob)).Should(Succeed())
+				Expect(createdJob.Status.Conditions).Should(HaveLen(1))
+				Expect(createdJob.Status.Conditions[0].Type).Should(Equal(batchv1.JobFailed))
+				Expect(createdJob.Status.Conditions[0].Status).Should(Equal(corev1.ConditionTrue))
+
+				// Trigger a reconcile by updating the AquaductDomain
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)).Should(Succeed())
+				if aquaductDomain.Annotations == nil {
+					aquaductDomain.Annotations = make(map[string]string)
+				}
+				aquaductDomain.Annotations["test-trigger"] = "1"
+				Expect(k8sClient.Update(ctx, aquaductDomain)).Should(Succeed())
+
+				By("Checking that AquaductDomain status reports the failure")
+				Eventually(func() bool {
+					err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
+					if err != nil {
+						return false
+					}
+					return aquaductDomain.Status.LastCronJobFailure != nil
+				}, timeout, interval).Should(BeTrue())
+
+				// Clean up
+				Expect(k8sClient.Delete(ctx, aquaductDomain)).Should(Succeed())
+				Eventually(func() bool {
+					err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
+					return k8serrors.IsNotFound(err)
+				}, timeout, interval).Should(BeTrue())
+			})*/
+
 		It("Should successfully delete a CronJob when AquaductDomain is deleted", func() {
 			By("Creating an AquaductDomain for deletion test")
 			// Create bastion b5 for the delete test.
@@ -314,7 +429,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, b5)).Should(Succeed())
-	
+
 			aquaductDomain := &aquaductv1alpha1.AquaductDomain{
 				TypeMeta: metav1.TypeMeta{
 					APIVersion: "aquaduct.dev/v1alpha1",

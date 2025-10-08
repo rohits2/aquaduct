@@ -78,9 +78,17 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	testEnv = &envtest.Environment{
+		BinaryAssetsDirectory: func() string {
+			if p := os.Getenv("KUBEBUILDER_ASSETS"); p != "" {
+				return p
+			}
+			return "/home/rohit/.local/share/kubebuilder-envtest/k8s/1.29.0-linux-amd64"
+		}(),
 		CRDDirectoryPaths:     []string{apiCRDPath, tmpDir},
 		ErrorIfCRDPathMissing: true,
 	}
+
+	By("Using binary assets directory: " + testEnv.BinaryAssetsDirectory)
 
 	cfg, err = testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())

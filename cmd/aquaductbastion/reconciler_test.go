@@ -218,4 +218,5 @@ var _ = Describe("AquaductBastion controller", func() {
 			}, timeout, interval).Should(BeTrue())
 		})
 	})
+
 })

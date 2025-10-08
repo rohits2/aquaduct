@@ -2,6 +2,7 @@ package aquaductbastion_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -44,9 +45,17 @@ var _ = BeforeSuite(func() {
 	By("bootstrapping test environment")
 	_, filename, _, _ := runtime.Caller(0)
 	testEnv = &envtest.Environment{
+		BinaryAssetsDirectory: func() string {
+			if p := os.Getenv("KUBEBUILDER_ASSETS"); p != "" {
+				return p
+			}
+			return "/home/rohit/.local/share/kubebuilder-envtest/k8s/1.29.0-linux-amd64"
+		}(),
 		CRDDirectoryPaths:     []string{filepath.Join(filepath.Dir(filename), "..", "..", "api", "v1alpha1")},
 		ErrorIfCRDPathMissing: true,
 	}
+
+	By("Using binary assets directory: " + testEnv.BinaryAssetsDirectory)
 
 	var err error
 	cfg, err = testEnv.Start()

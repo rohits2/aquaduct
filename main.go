@@ -3,14 +3,20 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 
+	aquaductv1alpha1 "aquaduct.dev/aquaduct/api/v1alpha1"
 	cmd_package "aquaduct.dev/aquaduct/cmd"
 	ddns "aquaduct.dev/aquaduct/ddns"
 	frp "aquaduct.dev/aquaduct/frp"
 	probe "aquaduct.dev/aquaduct/probe"
 	"github.com/spf13/cobra"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 )
 
 var rootCmd = &cobra.Command{
@@ -194,14 +200,96 @@ var probeCmd = &cobra.Command{
 	Short: "Determine if this node has a public IPv4 address",
 	Long:  `Determine if this node has a public IPv4 address, and optionally create an AquaductBastion.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		// createHostName is already populated by StringVarP
+		probePort, _ := cmd.Flags().GetInt("port")
+
+		// Get public IP first
+		publicIP, err := probe.GetPublicIP()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error getting public IP: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Detected public IP: %s\n", publicIP)
+
+		// Create mux and add public IP endpoint
+		mux := http.NewServeMux()
+		mux.HandleFunc("/public-ip", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, publicIP)
+		})
+
+		// Start the web server
+		actualPort, serverURL, err := probe.StartWebServer(probePort, mux)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error starting probe web server: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Probe web server started on %s (port %d)\n", serverURL, actualPort)
+
+		// Check accessibility
+		publicServerURL := fmt.Sprintf("http://%s:%d", publicIP, actualPort)
+		fmt.Printf("Checking accessibility of %s from public internet...\n", publicServerURL)
+		isAccessible, err := probe.CheckAccessibility(publicServerURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error checking accessibility: %v\n", err)
+			os.Exit(1)
+			// Don't exit, just report the error
+		}
+
+		if isAccessible {
+			fmt.Printf("Successfully accessed probe server at %s\n", publicServerURL)
+		} else {
+			fmt.Printf("Could not access probe server at %s. It might be behind a NAT or firewall.\n", publicServerURL)
+		}
+
 		if createHostName == "" {
 			fmt.Println("Probing for public IPv4 address.")
 		} else {
-			fmt.Printf("Probing for public IPv4 address. Create host with name: %s\n", createHostName)
+			createAquaductBastion(publicIP, createHostName)
 		}
-		// TODO: Implement actual probe logic here
 	},
+}
+
+func createAquaductBastion(publicIP, name string) {
+	fmt.Printf("Probing for public IPv4 address. Create host with name: %s\n", createHostName)
+
+	// Set up scheme for Kubernetes client
+	scheme := runtime.NewScheme()
+	if err := aquaductv1alpha1.AddToScheme(scheme); err != nil {
+		fmt.Fprintf(os.Stderr, "Error adding AquaductBastion to scheme: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Get Kubernetes config
+	cfg, err := config.GetConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error getting Kubernetes config: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Create Kubernetes client
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating Kubernetes client: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Create AquaductBastion object
+	bastion := &aquaductv1alpha1.AquaductBastion{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      createHostName,
+			Namespace: "default",
+		},
+		Spec: aquaductv1alpha1.AquaductBastionSpec{
+			PublicIP: publicIP,
+		},
+	}
+
+	// Create the AquaductBastion in the cluster
+	if err := cl.Create(context.TODO(), bastion); err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating AquaductBastion: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Successfully created AquaductBastion '%s' with public IP %s\n", createHostName, publicIP)
 }
 
 var operatorCmd = &cobra.Command{
@@ -239,46 +327,6 @@ func init() {
 	ddnsCmd.AddCommand(ddnsRemoveCmd)
 	ddnsCmd.AddCommand(ddnsSyncCmd)
 
-	probeCmd.Run = func(cmd *cobra.Command, args []string) {
-		probePort, _ := cmd.Flags().GetInt("port")
-
-		// Start the web server
-		actualPort, serverURL, err := probe.StartWebServer(probePort, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error starting probe web server: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Probe web server started on %s (port %d)\n", serverURL, actualPort)
-
-		// Get public IP
-		publicIP, err := probe.GetPublicIP()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error getting public IP: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Detected public IP: %s\n", publicIP)
-
-		// Check accessibility
-		publicServerURL := fmt.Sprintf("http://%s:%d", publicIP, actualPort)
-		fmt.Printf("Checking accessibility of %s from public internet...\n", publicServerURL)
-		isAccessible, err := probe.CheckAccessibility(publicServerURL)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error checking accessibility: %v\n", err)
-			// Don't exit, just report the error
-		}
-
-		if isAccessible {
-			fmt.Printf("Successfully accessed probe server at %s\n", publicServerURL)
-		} else {
-			fmt.Printf("Could not access probe server at %s. It might be behind a NAT or firewall.\n", publicServerURL)
-		}
-
-		if createHostName == "" {
-			fmt.Println("Probing for public IPv4 address.")
-		} else {
-			fmt.Printf("Probing for public IPv4 address. Create host with name: %s\n", createHostName)
-		}
-	}
 	probeCmd.Flags().StringVarP(&createHostName, "create-host", "", "", "Create an AquaductBastion if a public IPv4 is found. Optionally specify a name.")
 	probeCmd.Flags().IntP("port", "p", 0, "Port for the probe web server (0 for random)")
 	rootCmd.AddCommand(probeCmd)

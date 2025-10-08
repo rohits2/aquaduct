@@ -61,7 +61,8 @@ This CRD is automatically created by `aquaduct probe --create-host` and represen
 
 This CRD is used to control a `Deployment` of `aquaduct host`, using the host network of the bastion.  
 The deployment is updated to maintain an instance of `aquaduct host` running on the single host node with host network access.
-The one exception to this is if the deployment status is set to "External" in which case no deployment is created (the host is running outside the cluster).
+
+The one exception to this is if the deployment status is set to `External` in which case no deployment is created (the host is running outside the cluster).  Status `External` bastions are reconciled by `AquaductTaaS`.
 
 ### `AquaductTunnel`
 
@@ -78,5 +79,18 @@ This CRD is used to represent a tunnel. It is used to control multiple `Deployme
 This CRD stores information mapping each domain to at least one `AquaductBastion`.  It is used to:
  - create `cert-manager` `Certificate`s for https domains, using LetsEncrypt with the `dns01` resolver
  - create and update a `CronJob` to invoke `aquaduct ddns sync` to periodically sync DNS records to `AquaductBastion` IPs
+   - monitor the `CronJob` status and sync it into the `AquaductDomain` status, so that failed DNS updates are reported
  - read `AquaductBastion` IPs and sync them into the domain status
    - If the domain doesn't specify any `AquaductBastion`, assume it applies to all of them
+
+### `AquaductTaaS`
+
+This CRD stores information about the user's online `aquaduct.dev` account.  Specifically, it stores the user's long-lived access token.  Then, by connecting to `api.aquaduct.dev`, it reconciles the following information into the cluster:
+
+ - Any `External` (i.e. hosted in the cloud) `AquaductBastion`s and their tokens
+ - Values for `LETSENCRYPT_EMAIL` and `CLOUDFLARE_API_TOKEN`
+
+It will read the user's account settings, and then optionally sync the following data back to `api.aquaduct.dev`:
+
+ - Prometheus metrics from `AquaductBastion` instances in the cluster
+ - Any bastions hosted in the cluster and their tokens

@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	certmanager "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 
@@ -75,9 +76,17 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	testEnv = &envtest.Environment{
+		BinaryAssetsDirectory: func() string {
+			if p := os.Getenv("KUBEBUILDER_ASSETS"); p != "" {
+				return p
+			}
+			return "/home/rohit/.local/share/kubebuilder-envtest/k8s/1.29.0-linux-amd64"
+		}(),
 		CRDDirectoryPaths:     []string{apiCRDPath, tmpDir},
 		ErrorIfCRDPathMissing: true,
 	}
+
+	By("Using binary assets directory: " + testEnv.BinaryAssetsDirectory)
 
 	var err2 error
 	cfg, err2 = testEnv.Start()
@@ -105,6 +114,9 @@ var _ = BeforeSuite(func() {
 
 	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme,
+		Metrics: server.Options{
+			BindAddress: "127.0.0.1:0",
+		},
 	})
 	Expect(err).ToNot(HaveOccurred())
 

@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -95,7 +96,13 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 	}
 
 	// Ensure CronJob exists/updated in the same namespace as the AquaductDomain
-	err = reconcileCron(ctx, *observedAd, resolvedIPs, r, logger)
+	observedCron, err := reconcileCron(ctx, *observedAd, resolvedIPs, r, logger)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	// Check for CronJob failures and update status
+	lastFailure, err := getLastCronJobFailure(ctx, observedCron, r, logger)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -104,6 +111,7 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 	desiredAd := observedAd.DeepCopy()
 	// Set status based on resolved bastion IPs
 	desiredAd.Status.ResolvedIPs = resolvedIPs
+	desiredAd.Status.LastCronJobFailure = lastFailure
 	controllerutil.AddFinalizer(desiredAd, "aquaduct.dev/domain-finalizer")
 	changed, err := resource.Resource(resource.Options{
 		Name: "aquaductdomain/status/" + nn.String(),
@@ -146,7 +154,7 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 	return reconcile.Result{}, nil
 }
 
-func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, resolvedIPs []string, r *AquaductDomainReconciler, logger logr.Logger) error {
+func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, resolvedIPs []string, r *AquaductDomainReconciler, logger logr.Logger) (*batchv1.CronJob, error) {
 	cronName := ad.Name + "-ddns-cronjob"
 	cronLookup := types.NamespacedName{Name: cronName, Namespace: ad.Namespace}
 	cronExists := true
@@ -200,9 +208,9 @@ func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, reso
 		Delete: func() error { return r.Delete(ctx, desiredCron) },
 	})
 	if err != nil && changed {
-		return err
+		return nil, err
 	}
-	return nil
+	return observedCron, nil
 }
 
 func reconcileCertificate(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, r *AquaductDomainReconciler, logger logr.Logger) error {
@@ -402,10 +410,64 @@ func resolveBastionIPs(ctx context.Context, r *AquaductDomainReconciler, ad *aqu
 	return ips, nil
 }
 
+func getLastCronJobFailure(ctx context.Context, cronJob *batchv1.CronJob, r *AquaductDomainReconciler, logger logr.Logger) (*metav1.Time, error) {
+	jobList := &batchv1.JobList{}
+	if err := r.List(ctx, jobList, client.InNamespace(cronJob.Namespace)); err != nil {
+		logger.Error(err, "failed to list jobs for CronJob", "cronJob", cronJob.Name)
+		return nil, err
+	}
+	logger.Info("Listing jobs", "count", len(jobList.Items))
+
+	var lastFailure *metav1.Time
+	for _, job := range jobList.Items {
+		// Check if the CronJob is an owner of this Job
+		isOwned := false
+		for _, ownerRef := range job.OwnerReferences {
+			if ownerRef.UID == cronJob.UID {
+				isOwned = true
+				break
+			}
+		}
+		logger.Info("Checking job", "name", job.Name, "owned", isOwned)
+		if !isOwned {
+			continue
+		}
+
+		logger.Info("Job conditions", "conditions", job.Status.Conditions)
+		for _, condition := range job.Status.Conditions {
+			if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
+				if lastFailure == nil || condition.LastTransitionTime.After(lastFailure.Time) {
+					lastFailure = &condition.LastTransitionTime
+				}
+			}
+		}
+	}
+	return lastFailure, nil
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *AquaductDomainReconciler) SetupWithManager(mgr manager.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aquaductv1alpha1.AquaductDomain{}).
 		Owns(&batchv1.CronJob{}).
+		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.findAquaductDomainForJob)).
 		Complete(r)
+}
+
+// findAquaductDomainForJob finds the AquaductDomain that owns the CronJob that owns the Job
+func (r *AquaductDomainReconciler) findAquaductDomainForJob(ctx context.Context, obj client.Object) []reconcile.Request {
+	job := obj.(*batchv1.Job)
+	for _, owner := range job.OwnerReferences {
+		if owner.Kind == "CronJob" {
+			cronJob := &batchv1.CronJob{}
+			if err := r.Get(ctx, client.ObjectKey{Name: owner.Name, Namespace: job.Namespace}, cronJob); err == nil {
+				for _, owner2 := range cronJob.OwnerReferences {
+					if owner2.Kind == "AquaductDomain" {
+						return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: owner2.Name, Namespace: job.Namespace}}}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
