@@ -33,7 +33,7 @@ generate:
 # Generate CRDs and RBAC
 manifests:
 	@echo "Generating CRDs and RBAC..."
-	@~/go/bin/controller-gen crd rbac:roleName=controller-role paths="./..." output:crd:artifacts:config=charts/aquaduct/templates/crds/ output:rbac:artifacts:config=charts/aquaduct/templates/
+	@~/go/bin/controller-gen crd rbac:roleName=aquaduct-controller-role paths="./..." output:crd:artifacts:config=charts/aquaduct/templates/crds/ output:rbac:artifacts:config=charts/aquaduct/templates/
 
 # Release pipeline: build the image and push to the registry specified by IMAGE:TAG
 # Usage:

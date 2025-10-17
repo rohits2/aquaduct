@@ -149,16 +149,15 @@ var _ = Describe("AquaductDomain controller", func() {
 			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].Name).Should(Equal("CLOUDFLARE_API_TOKEN"))
 			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef.Name).Should(Equal("aquaduct-secrets"))
 
-			// Verify Issuer was created in aquaduct-system with expected name so TLS Certificates can be issued.
-			issuerLookupKey := types.NamespacedName{Name: "cloudflare-issuer", Namespace: "aquaduct-system"}
-			createdIssuer := &certmanager.Issuer{}
+			// Verify ClusterIssuer was created with expected name so TLS Certificates can be issued.
+			createdClusterIssuer := &certmanager.ClusterIssuer{}
 			Eventually(func() bool {
-				err := k8sClient.Get(ctx, issuerLookupKey, createdIssuer)
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: "cloudflare-issuer"}, createdClusterIssuer)
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
-
-			// Verify Certificate exists in aquaduct-system with expected fields.
-			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: "aquaduct-system"}
+			
+			// Verify Certificate exists in the same namespace as the AquaductDomain with expected fields.
+			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: AquaductDomainNamespace}
 			createdCert := &certmanager.Certificate{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, certLookupKey, createdCert)
@@ -167,7 +166,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			Expect(createdCert.Spec.SecretName).To(Equal(AquaductDomainName + "-tls-secret"))
 			Expect(createdCert.Spec.DNSNames).To(ContainElement("example.com"))
 			Expect(createdCert.Spec.IssuerRef.Name).To(Equal("cloudflare-issuer"))
-			Expect(createdCert.Spec.IssuerRef.Kind).To(Equal("Issuer"))
+			Expect(createdCert.Spec.IssuerRef.Kind).To(Equal("ClusterIssuer"))
 
 			By("Checking if AquaductDomain status is updated")
 			Eventually(func() bool {
@@ -236,16 +235,15 @@ var _ = Describe("AquaductDomain controller", func() {
 				return reflect.DeepEqual(aquaductDomain.Status.ResolvedIPs, []string{"192.0.2.1"})
 			}, timeout, interval).Should(BeTrue())
 
-			// Verify Issuer exists after initial creation as the reconciler creates it when missing.
-			issuerLookupKey := types.NamespacedName{Name: "cloudflare-issuer", Namespace: "aquaduct-system"}
-			createdIssuer := &certmanager.Issuer{}
+			// Verify ClusterIssuer exists after initial creation as the reconciler creates it when missing.
+			createdClusterIssuer := &certmanager.ClusterIssuer{}
 			Eventually(func() bool {
-				err := k8sClient.Get(ctx, issuerLookupKey, createdIssuer)
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: "cloudflare-issuer"}, createdClusterIssuer)
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
-
-			// Verify Certificate exists in aquaduct-system with expected fields.
-			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: "aquaduct-system"}
+			
+			// Verify Certificate exists in the same namespace as the AquaductDomain with expected fields.
+			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: AquaductDomainNamespace}
 			createdCert := &certmanager.Certificate{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, certLookupKey, createdCert)
@@ -254,7 +252,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			Expect(createdCert.Spec.SecretName).To(Equal(AquaductDomainName + "-tls-secret"))
 			Expect(createdCert.Spec.DNSNames).To(ContainElement("example.com"))
 			Expect(createdCert.Spec.IssuerRef.Name).To(Equal("cloudflare-issuer"))
-			Expect(createdCert.Spec.IssuerRef.Kind).To(Equal("Issuer"))
+			Expect(createdCert.Spec.IssuerRef.Kind).To(Equal("ClusterIssuer"))
 
 			By("Creating new bastions and updating the AquaductDomain's bastion list")
 			// Create two new bastions b3 and b4
@@ -461,16 +459,15 @@ var _ = Describe("AquaductDomain controller", func() {
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
 
-			// Ensure Issuer exists as part of reconciliation for delete flow.
-			issuerLookupKey := types.NamespacedName{Name: "cloudflare-issuer", Namespace: "aquaduct-system"}
-			createdIssuer := &certmanager.Issuer{}
+			// Ensure ClusterIssuer exists as part of reconciliation for delete flow.
+			createdClusterIssuer := &certmanager.ClusterIssuer{}
 			Eventually(func() bool {
-				err := k8sClient.Get(ctx, issuerLookupKey, createdIssuer)
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: "cloudflare-issuer"}, createdClusterIssuer)
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
-
-			// Verify Certificate exists in aquaduct-system even when no tunnels exist / on delete flow.
-			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: "aquaduct-system"}
+			
+			// Verify Certificate exists in the same namespace as the AquaductDomain even when no tunnels exist / on delete flow.
+			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: AquaductDomainNamespace}
 			createdCert := &certmanager.Certificate{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, certLookupKey, createdCert)
@@ -480,7 +477,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			Expect(createdCert.Spec.SecretName).To(Equal(AquaductDomainName + "-tls-secret"))
 			Expect(createdCert.Spec.DNSNames).To(ContainElement(aquaductDomain.Spec.Domain))
 			Expect(createdCert.Spec.IssuerRef.Name).To(Equal("cloudflare-issuer"))
-			Expect(createdCert.Spec.IssuerRef.Kind).To(Equal("Issuer"))
+			Expect(createdCert.Spec.IssuerRef.Kind).To(Equal("ClusterIssuer"))
 
 			By("Deleting the AquaductDomain")
 			Expect(k8sClient.Delete(ctx, aquaductDomain)).Should(Succeed())

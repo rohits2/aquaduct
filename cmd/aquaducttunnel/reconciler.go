@@ -36,7 +36,11 @@ import (
 )
 
 const frpImage = "ghcr.io/rohits2/aquaduct"
-const certNamespace = "aquaduct-system"
+/*
+ Certificates and Deployments created by AquaductTunnel should live in the same
+ namespace as the AquaductTunnel CR. This allows multiple namespaces to operate
+ independently. The previous hard-coded "aquaduct-system" namespace is removed.
+*/
 const tunnelFinalizer = "aquaduct.dev/tunnel-finalizer"
 const frpsControlPort = 9092
 
@@ -158,9 +162,9 @@ func aggregateDeploymentStatus(statuses map[string]string) string {
 func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aquaductv1alpha1.AquaductTunnel, logger logr.Logger) ([]aquaductv1alpha1.AquaductBastion, error) {
 	var result []aquaductv1alpha1.AquaductBastion
 	if len(at.Spec.BastionNames) == 0 {
-		// list all bastions in this namespace
+		// list all bastions in this namespace (same namespace as the AquaductTunnel)
 		list := &aquaductv1alpha1.AquaductBastionList{}
-		if err := r.List(ctx, list, client.InNamespace("aquaduct-system")); err != nil {
+		if err := r.List(ctx, list, client.InNamespace(at.Namespace)); err != nil {
 			return nil, err
 		}
 		for _, b := range list.Items {
@@ -174,7 +178,7 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 	// fetch each named bastion in the tunnel's namespace
 	for _, name := range at.Spec.BastionNames {
 		b := &aquaductv1alpha1.AquaductBastion{}
-		lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
+		lookup := types.NamespacedName{Name: name, Namespace: at.Namespace}
 		if err := r.Get(ctx, lookup, b); err != nil {
 			logger.Info("failed to fetch AquaductBastion", "name", name, "error", err)
 			if k8serrors.IsNotFound(err) {
@@ -194,17 +198,22 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 func (r *AquaductTunnelReconciler) reconcileDeploymentForBastion(ctx context.Context, at aquaductv1alpha1.AquaductTunnel, b aquaductv1alpha1.AquaductBastion, logger logr.Logger) (string, error) {
 	// Deployment name: <tunnel-name>-<bastion-name>
 	name := fmt.Sprintf("%s-%s", at.Name, b.Name)
-	lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
+	// Deployment should be created in the same namespace as the AquaductTunnel CR
+	lookup := types.NamespacedName{Name: name, Namespace: at.Namespace}
 	deployExists := false
 
 	observed := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
-			Namespace: "aquaduct-system",
+			Namespace: at.Namespace,
 			Labels: map[string]string{
 				"app":              "aquaduct",
 				"aquaduct_tunnel":  at.Name,
 				"aquaduct_bastion": b.Name,
+			},
+			Annotations: map[string]string{
+				// Owner annotation for quick discovery
+				"aquaduct.dev/owner": at.Name,
 			},
 		},
 	}
@@ -213,6 +222,11 @@ func (r *AquaductTunnelReconciler) reconcileDeploymentForBastion(ctx context.Con
 	}
 
 	desired := observed.DeepCopy()
+	// Ensure owner annotation exists on desired deployment as well.
+	if desired.ObjectMeta.Annotations == nil {
+		desired.ObjectMeta.Annotations = map[string]string{}
+	}
+	desired.ObjectMeta.Annotations["aquaduct.dev/owner"] = at.Name
 
 	// Build command string: tests expect arguments in simple form
 	cmd := buildTunnelCommand(at.Spec.Src, at.Spec.Dst, b.Spec.Token, b.Spec.PublicIP)
@@ -362,7 +376,8 @@ func (r *AquaductTunnelReconciler) checkCertificate(ctx context.Context, at *aqu
 	}
 	// Replace dots with dashes for cert name
 	certName := strings.ReplaceAll(domain, ".", "-") + "-tls"
-	certLookup := types.NamespacedName{Name: certName, Namespace: certNamespace}
+	// Certificates should live in the same namespace as the AquaductTunnel
+	certLookup := types.NamespacedName{Name: certName, Namespace: at.Namespace}
 	observed := &certmanager.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      certLookup.Name,

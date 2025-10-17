@@ -2,7 +2,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: controller-role
+  name: aquaduct-controller-role
 rules:
 - apiGroups:
   - ""
@@ -103,7 +103,7 @@ rules:
   - cert-manager.io
   resources:
   - certificates
-  - issuers
+  - clusterissuers
   verbs:
   - create
   - delete

@@ -15,6 +15,7 @@ import (
 	frp "aquaduct.dev/aquaduct/frp"
 	probe "aquaduct.dev/aquaduct/probe"
 	"github.com/spf13/cobra"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -285,25 +286,45 @@ func createAquaductBastion(publicIP string) {
 		os.Exit(1)
 	}
 
-	// Create AquaductBastion object
-	bastion := &aquaductv1alpha1.AquaductBastion{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      createHostName,
-			Namespace: namespace,
-		},
-		Spec: aquaductv1alpha1.AquaductBastionSpec{
-			PublicIP: publicIP,
-			Token:    generateRandomToken(),
-		},
-	}
-
-	// Create the AquaductBastion in the cluster
-	if err := cl.Create(context.TODO(), bastion); err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating AquaductBastion: %v\n", err)
+	// Check if AquaductBastion already exists
+	existingBastion := &aquaductv1alpha1.AquaductBastion{}
+	err = cl.Get(context.TODO(), client.ObjectKey{Name: createHostName, Namespace: namespace}, existingBastion)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		fmt.Fprintf(os.Stderr, "Error checking existing AquaductBastion: %v\n", err)
 		os.Exit(1)
 	}
 
-	fmt.Printf("Successfully created AquaductBastion '%s' with public IP %s\n", createHostName, publicIP)
+	if k8serrors.IsNotFound(err) {
+		// Create new AquaductBastion
+		bastion := &aquaductv1alpha1.AquaductBastion{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      createHostName,
+				Namespace: namespace,
+			},
+			Spec: aquaductv1alpha1.AquaductBastionSpec{
+				PublicIP: publicIP,
+				Token:    generateRandomToken(),
+			},
+		}
+
+		// Create the AquaductBastion in the cluster
+		if err := cl.Create(context.TODO(), bastion); err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating AquaductBastion: %v\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Printf("Successfully created AquaductBastion '%s' with public IP %s\n", createHostName, publicIP)
+	} else {
+		// Update existing AquaductBastion
+		existingBastion.Spec.PublicIP = publicIP
+		// Keep existing token, don't regenerate
+		if err := cl.Update(context.TODO(), existingBastion); err != nil {
+			fmt.Fprintf(os.Stderr, "Error updating AquaductBastion: %v\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Printf("Successfully updated AquaductBastion '%s' with public IP %s\n", createHostName, publicIP)
+	}
 }
 
 var operatorCmd = &cobra.Command{

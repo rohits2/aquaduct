@@ -59,7 +59,7 @@ type AquaductDomainReconciler struct {
 //+kubebuilder:rbac:groups=batch,resources=cronjobs/status,verbs=get
 //+kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
 //+kubebuilder:rbac:groups=batch,resources=jobs/status,verbs=get
-//+kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
@@ -177,6 +177,11 @@ func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, reso
 		cronExists = true
 	}
 	desiredCron := observedCron.DeepCopy()
+	// Ensure owner annotation so other systems can quickly determine which AquaductDomain owns this resource.
+	if desiredCron.ObjectMeta.Annotations == nil {
+		desiredCron.ObjectMeta.Annotations = map[string]string{}
+	}
+	desiredCron.ObjectMeta.Annotations["aquaduct.dev/owner"] = ad.Name
 	desiredCron.Spec = desiredCronJobSpec(&ad, resolvedIPs)
 	changed, err := resource.Resource(resource.Options{
 		Name:        "cronjob/" + cronLookup.String(),
@@ -227,12 +232,13 @@ func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, reso
 
 func reconcileCertificate(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, r *AquaductDomainReconciler, logger logr.Logger) error {
 	certName := ad.Name + "-tls"
-	certLookup := types.NamespacedName{Name: certName, Namespace: issuerNamespace}
+	// Certificates should be created in the same namespace as the AquaductDomain
+	certLookup := types.NamespacedName{Name: certName, Namespace: ad.Namespace}
 	certExists := true
 	observedCert := &certmanager.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      certName,
-			Namespace: issuerNamespace,
+			Namespace: ad.Namespace,
 		},
 	}
 	if err := r.Get(ctx, certLookup, observedCert); err != nil {
@@ -246,13 +252,18 @@ func reconcileCertificate(ctx context.Context, ad aquaductv1alpha1.AquaductDomai
 	} else {
 		certExists = true
 	}
-
 	desiredCert := observedCert.DeepCopy()
+	// Place certificate in same namespace as the AquaductDomain and annotate owner
+	if desiredCert.ObjectMeta.Annotations == nil {
+		desiredCert.ObjectMeta.Annotations = map[string]string{}
+	}
+	desiredCert.ObjectMeta.Annotations["aquaduct.dev/owner"] = ad.Name
 	desiredCert.Spec.DNSNames = []string{ad.Spec.Domain}
 	desiredCert.Spec.SecretName = ad.Name + "-tls-secret"
+	// Use ClusterIssuer cluster-scoped
 	desiredCert.Spec.IssuerRef = cmmeta.ObjectReference{
 		Name: issuerName,
-		Kind: "Issuer",
+		Kind: "ClusterIssuer",
 	}
 
 	changed, err := resource.Resource(resource.Options{
@@ -291,30 +302,30 @@ func reconcileCertificate(ctx context.Context, ad aquaductv1alpha1.AquaductDomai
 	}
 	return nil
 }
-
 func reconcileIssuer(ctx context.Context, r *AquaductDomainReconciler, logger logr.Logger) error {
-	issuerLookup := types.NamespacedName{Name: issuerName, Namespace: issuerNamespace}
+	// ClusterIssuer is cluster-scoped; identify by name only.
+	issuerKey := types.NamespacedName{Name: issuerName}
 	issuerExists := false
-	observedIssuer := certmanager.Issuer{
+	observedClusterIssuer := certmanager.ClusterIssuer{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      issuerName,
-			Namespace: issuerNamespace,
+			Name: issuerName,
 		},
 	}
-	if err := r.Get(ctx, issuerLookup, &observedIssuer); err != nil {
+	// Use client.Get with a NamespacedName; namespace will be ignored for cluster-scoped resources.
+	if err := r.Get(ctx, issuerKey, &observedClusterIssuer); err != nil {
 		// If the API returns NotFound the resource doesn't exist; log and continue.
 		if k8serrors.IsNotFound(err) {
 			issuerExists = false
-			logger.Info("Issuer not found; might have been deleted")
+			logger.Info("ClusterIssuer not found; might have been deleted")
 		} else {
 			// Unexpected errors should be logged (and surfaced later if needed).
 			issuerExists = false
-			logger.Error(err, "failed to fetch Issuer")
+			logger.Error(err, "failed to fetch ClusterIssuer")
 		}
 	} else {
 		issuerExists = true
 	}
-	// Read email from secret
+	// Read email from secret in the issuerSecret namespace (kept as aquaduct-system)
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Name: cloudflareSecretName, Namespace: issuerNamespace}, secret); err != nil {
 		logger.Error(err, "failed to get secret for email")
@@ -327,9 +338,9 @@ func reconcileIssuer(ctx context.Context, r *AquaductDomainReconciler, logger lo
 	}
 	email := string(emailBytes)
 
-	// Create a minimal Issuer object. Tests only check presence by name.
-	desiredIssuer := observedIssuer.DeepCopy()
-	desiredIssuer.Spec = certmanager.IssuerSpec{
+	// Create a minimal ClusterIssuer object. Tests only check presence by name.
+	desiredClusterIssuer := observedClusterIssuer.DeepCopy()
+	desiredClusterIssuer.Spec = certmanager.IssuerSpec{
 		IssuerConfig: certmanager.IssuerConfig{
 			ACME: &cmacme.ACMEIssuer{
 				Server: "https://acme-v02.api.letsencrypt.org/directory",
@@ -357,25 +368,25 @@ func reconcileIssuer(ctx context.Context, r *AquaductDomainReconciler, logger lo
 			},
 		},
 	}
-	desiredIssuer.ObjectMeta.Name = issuerName
-	desiredIssuer.ObjectMeta.Namespace = issuerNamespace
+	desiredClusterIssuer.ObjectMeta.Name = issuerName
+	// ClusterIssuer is cluster-scoped; do not set Namespace.
 
 	changed, err := resource.Resource(resource.Options{
-		Name:        "issuer/" + issuerLookup.String(),
+		Name:        "clusterissuer/" + issuerName,
 		Log:         func(v ...any) { logger.Info(fmt.Sprint(v...)) },
 		Exists:      func() bool { return issuerExists },
 		ShouldExist: func() bool { return true },
 		IsUpToDate: func() bool {
-			return reflect.DeepEqual(desiredIssuer.Spec, observedIssuer.Spec)
+			return reflect.DeepEqual(desiredClusterIssuer.Spec, observedClusterIssuer.Spec)
 		},
 		Create: func() error {
-			if err := r.Create(ctx, desiredIssuer); err != nil {
+			if err := r.Create(ctx, desiredClusterIssuer); err != nil {
 				return err
 			}
 			return nil
 		},
 		Update: func() error {
-			if err := r.Update(ctx, desiredIssuer); err != nil {
+			if err := r.Update(ctx, desiredClusterIssuer); err != nil {
 				return err
 			}
 			return nil
