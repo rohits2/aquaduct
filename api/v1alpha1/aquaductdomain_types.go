@@ -13,14 +13,14 @@ type AquaductDomainSpec struct {
 	AquaductBastions []string `json:"aquaductBastions"`
 }
 
-// AquaductDomainStatus defines the observed state of AquaductDomain
-type AquaductDomainStatus struct {
-	// ResolvedIP is the IP address that the domain currently resolves to.
-	ResolvedIPs []string `json:"resolvedIP,omitempty"`
-
-	// LastCronJobFailure is the time of the last failed DNS update CronJob.
-	LastCronJobFailure *metav1.Time `json:"lastCronJobFailure,omitempty"`
-}
+ // AquaductDomainStatus defines the observed state of AquaductDomain
+ type AquaductDomainStatus struct {
+ 	// ResolvedIP is the IP address that the domain currently resolves to.
+ 	ResolvedIPs []string `json:"resolvedIP,omitempty"`
+ 
+ 	// LastSyncFailure is the time of the last failed DNS sync attempt.
+ 	LastSyncFailure *metav1.Time `json:"lastSyncFailure,omitempty"`
+ }
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status

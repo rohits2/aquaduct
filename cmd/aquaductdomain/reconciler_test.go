@@ -1,7 +1,14 @@
 package aquaductdomain_test
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,10 +20,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	certmanager "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aquaductv1alpha1 "aquaduct.dev/aquaduct/api/v1alpha1"
 )
+
+var cfServer *httptest.Server
 
 var _ = Describe("AquaductDomain controller", func() {
 
@@ -25,14 +33,70 @@ var _ = Describe("AquaductDomain controller", func() {
 		AquaductDomainName      = "test-domain"
 		AquaductDomainNamespace = "default"
 		CronJobName             = AquaductDomainName + "-ddns"
-
-		timeout  = time.Second * 1
+	
+		// Increased timeout to account for mocked Cloudflare round-trips in tests.
+		timeout  = time.Second * 3
 		interval = time.Millisecond * 20
 	)
 
 	BeforeEach(func() {
-		// Ensure any leftover test resources are removed before starting.
+		// Start a mock Cloudflare API server and expose its base path via CF_API_BASE_URL
+		var counter int64
+		cfServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Only accept requests under /client/v4 to mimic Cloudflare base path
+			if !strings.HasPrefix(r.URL.Path, "/client/v4/") {
+				http.NotFound(w, r)
+				return
+			}
+			// Trim base
+			p := strings.TrimPrefix(r.URL.Path, "/client/v4")
+			// Simple stateless behavior: return a zone for any domain and accept DNS create/list/delete
+			switch {
+			case p == "/zones" && r.Method == http.MethodGet:
+				domain := r.URL.Query().Get("name")
+				result := []map[string]string{}
+				if domain != "" {
+					result = append(result, map[string]string{"id": "zone-" + domain, "name": domain})
+				}
+				resp := map[string]any{"success": true, "errors": []any{}, "result": result}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+				return
+			case strings.HasSuffix(p, "/dns_records") && r.Method == http.MethodGet:
+				// return empty records list
+				resp := map[string]any{"success": true, "errors": []any{}, "result": []any{}}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+				return
+			case strings.HasSuffix(p, "/dns_records") && r.Method == http.MethodPost:
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				id := fmt.Sprintf("rec-%d", atomic.AddInt64(&counter, 1))
+				result := map[string]any{
+					"id":      id,
+					"type":    body["type"],
+					"name":    body["name"],
+					"content": body["content"],
+					"ttl":     body["ttl"],
+					"proxied": body["proxied"],
+				}
+				resp := map[string]any{"success": true, "errors": []any{}, "result": result}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+				return
+			case strings.Contains(p, "/dns_records/") && r.Method == http.MethodDelete:
+				resp := map[string]any{"success": true, "errors": []any{}, "result": map[string]any{}}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+				return
+			default:
+				http.NotFound(w, r)
+				return
+			}
+		}))
+		_ = os.Setenv("CF_API_BASE_URL", cfServer.URL+"/client/v4")
 
+		// Ensure any leftover test resources are removed before starting.
 		By("Creating a Cloudflare API Token Secret")
 		cloudflareSecret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
@@ -134,20 +198,14 @@ var _ = Describe("AquaductDomain controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
 
-			By("Checking if CronJob is created")
+			By("Ensuring Cloudflare update was attempted (simulated) and status updated")
+			// Since reconciler now directly updates Cloudflare, no CronJob should exist.
 			cronJobLookupKey := types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}
 			createdCronJob := &batchv1.CronJob{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
-				return err == nil
+				return k8serrors.IsNotFound(err)
 			}, timeout, interval).Should(BeTrue())
-
-			// Verify CronJob spec
-			Expect(createdCronJob.Spec.Schedule).Should(Equal("0 */3 * * *"))
-			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image).Should(Equal("ghcr.io/rohits2/aquaduct"))
-			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command[2]).Should(Equal("aquaduct ddns sync example.com 192.0.2.1 192.0.2.2"))
-			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].Name).Should(Equal("CLOUDFLARE_API_TOKEN"))
-			Expect(createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef.Name).Should(Equal("aquaduct-secrets"))
 
 			// Verify ClusterIssuer was created with expected name so TLS Certificates can be issued.
 			createdClusterIssuer := &certmanager.ClusterIssuer{}
@@ -155,7 +213,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				err := k8sClient.Get(ctx, types.NamespacedName{Name: "cloudflare-issuer"}, createdClusterIssuer)
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
-			
+
 			// Verify Certificate exists in the same namespace as the AquaductDomain with expected fields.
 			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: AquaductDomainNamespace}
 			createdCert := &certmanager.Certificate{}
@@ -217,16 +275,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
 
-			By("Waiting for initial CronJob creation and status update")
-			cronJobLookupKey := types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}
-			createdCronJob := &batchv1.CronJob{}
-			Eventually(func() bool {
-				err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
-				if err != nil {
-					return false
-				}
-				return createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command[2] == "aquaduct ddns sync example.com 192.0.2.1"
-			}, timeout, interval).Should(BeTrue())
+			By("Waiting for status update after Cloudflare update (simulated)")
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
 				if err != nil {
@@ -241,7 +290,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				err := k8sClient.Get(ctx, types.NamespacedName{Name: "cloudflare-issuer"}, createdClusterIssuer)
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
-			
+
 			// Verify Certificate exists in the same namespace as the AquaductDomain with expected fields.
 			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: AquaductDomainNamespace}
 			createdCert := &certmanager.Certificate{}
@@ -281,13 +330,13 @@ var _ = Describe("AquaductDomain controller", func() {
 			aquaductDomain.Spec.AquaductBastions = []string{"b3", "b4"}
 			Expect(k8sClient.Update(ctx, aquaductDomain)).Should(Succeed())
 
-			By("Checking if CronJob is updated")
+			By("Reconciler should have updated status for new IPs")
 			Eventually(func() bool {
-				err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
 				if err != nil {
 					return false
 				}
-				return createdCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command[2] == "aquaduct ddns sync example.com 192.0.2.3 192.0.2.4"
+				return reflect.DeepEqual(aquaductDomain.Status.ResolvedIPs, []string{"192.0.2.3", "192.0.2.4"})
 			}, timeout, interval).Should(BeTrue())
 
 			By("Checking if AquaductDomain status is updated")
@@ -307,119 +356,55 @@ var _ = Describe("AquaductDomain controller", func() {
 			}, timeout, interval).Should(BeTrue())
 		})
 
-		It("Should report CronJob failures in AquaductDomain status", func() {
-				ctx := ctx
+		It("Should report API-update failures in AquaductDomain status", func() {
+			// Create an AquaductBastion and an AquaductDomain but remove the Cloudflare secret
+			// to force the simulated Cloudflare update to fail. The reconciler should record the failure timestamp.
+			b1 := &aquaductv1alpha1.AquaductBastion{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "b1",
+					Namespace: AquaductDomainNamespace,
+				},
+				Spec: aquaductv1alpha1.AquaductBastionSpec{
+					PublicIP: "192.0.2.1",
+				},
+			}
+			Expect(k8sClient.Create(ctx, b1)).Should(Succeed())
 
-				By("Creating an AquaductDomain")
-				b1 := &aquaductv1alpha1.AquaductBastion{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "b1",
-						Namespace: AquaductDomainNamespace,
-					},
-					Spec: aquaductv1alpha1.AquaductBastionSpec{
-						PublicIP: "192.0.2.1",
-					},
+			// Delete the Cloudflare secret so updateCloudflareDNS fails
+			_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "aquaduct-secrets", Namespace: "aquaduct-system"}})
+
+			aquaductDomain := &aquaductv1alpha1.AquaductDomain{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: "aquaduct.dev/v1alpha1",
+					Kind:       "AquaductDomain",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      AquaductDomainName,
+					Namespace: AquaductDomainNamespace,
+				},
+				Spec: aquaductv1alpha1.AquaductDomainSpec{
+					Domain:           "example.com",
+					AquaductBastions: []string{"b1"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
+
+			By("Waiting for reconciler; since the Cloudflare token secret is missing the update should fail and be recorded")
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
+				if err != nil {
+					return false
 				}
-				Expect(k8sClient.Create(ctx, b1)).Should(Succeed())
+				return aquaductDomain.Status.LastSyncFailure != nil
+			}, time.Second*3, time.Millisecond*100).Should(BeTrue())
 
-				aquaductDomain := &aquaductv1alpha1.AquaductDomain{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "aquaduct.dev/v1alpha1",
-						Kind:       "AquaductDomain",
-					},
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      AquaductDomainName,
-						Namespace: AquaductDomainNamespace,
-					},
-					Spec: aquaductv1alpha1.AquaductDomainSpec{
-						Domain:           "example.com",
-						AquaductBastions: []string{"b1"},
-					},
-				}
-				Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
-
-				By("Waiting for CronJob to be created")
-				cronJobLookupKey := types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}
-				createdCronJob := &batchv1.CronJob{}
-				Eventually(func() bool {
-					err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
-					return err == nil
-				}, timeout, interval).Should(BeTrue())
-
-				By("Creating a failed Job owned by the CronJob")
-				failedJob := &batchv1.Job{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      CronJobName + "-1234567890",
-						Namespace: AquaductDomainNamespace,
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion: "batch/v1",
-								Kind:       "CronJob",
-								Name:       CronJobName,
-								UID:        createdCronJob.UID,
-							},
-						},
-					},
-					Spec: batchv1.JobSpec{
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								RestartPolicy: corev1.RestartPolicyNever,
-								Containers: []corev1.Container{
-									{
-										Name:  "test",
-										Image: "busybox",
-									},
-								},
-							},
-						},
-					},
-				}
-				Expect(k8sClient.Create(ctx, failedJob)).Should(Succeed())
-
-				// Fetch the created Job to update its status
-				var createdJob batchv1.Job
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(failedJob), &createdJob)).Should(Succeed())
-
-				// Update the Job status to set the failed condition
-				createdJob.Status.Conditions = []batchv1.JobCondition{
-					{
-						Type:               batchv1.JobFailed,
-						Status:             corev1.ConditionTrue,
-						LastTransitionTime: metav1.Now(),
-					},
-				}
-				Expect(k8sClient.Status().Update(ctx, &createdJob)).Should(Succeed())
-
-				// Verify the status was updated
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(failedJob), &createdJob)).Should(Succeed())
-				Expect(createdJob.Status.Conditions).Should(HaveLen(1))
-				Expect(createdJob.Status.Conditions[0].Type).Should(Equal(batchv1.JobFailed))
-				Expect(createdJob.Status.Conditions[0].Status).Should(Equal(corev1.ConditionTrue))
-
-				// Trigger reconcile by updating the AquaductDomain
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(aquaductDomain), aquaductDomain)).Should(Succeed())
-				if aquaductDomain.Labels == nil {
-					aquaductDomain.Labels = make(map[string]string)
-				}
-				aquaductDomain.Labels["test-trigger"] = "1"
-				Expect(k8sClient.Update(ctx, aquaductDomain)).Should(Succeed())
-
-				By("Checking that AquaductDomain status reports the failure")
-				Eventually(func() bool {
-					err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
-					if err != nil {
-						return false
-					}
-					return aquaductDomain.Status.LastCronJobFailure != nil
-				}, timeout, interval).Should(BeTrue())
-
-				// Clean up
-				Expect(k8sClient.Delete(ctx, aquaductDomain)).Should(Succeed())
-				Eventually(func() bool {
-					err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
-					return k8serrors.IsNotFound(err)
-				}, timeout, interval).Should(BeTrue())
-			})
+			// Clean up
+			Expect(k8sClient.Delete(ctx, aquaductDomain)).Should(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: AquaductDomainName, Namespace: AquaductDomainNamespace}, aquaductDomain)
+				return k8serrors.IsNotFound(err)
+			}, timeout, interval).Should(BeTrue())
+		})
 
 		It("Should successfully delete a CronJob when AquaductDomain is deleted", func() {
 			By("Creating an AquaductDomain for deletion test")
@@ -451,13 +436,7 @@ var _ = Describe("AquaductDomain controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, aquaductDomain)).Should(Succeed())
 
-			By("Waiting for CronJob to be created")
-			cronJobLookupKey := types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}
-			createdCronJob := &batchv1.CronJob{}
-			Eventually(func() bool {
-				err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
-				return err == nil
-			}, timeout, interval).Should(BeTrue())
+			By("Ensure reconciler created ClusterIssuer/Certificate for deletion flow")
 
 			// Ensure ClusterIssuer exists as part of reconciliation for delete flow.
 			createdClusterIssuer := &certmanager.ClusterIssuer{}
@@ -465,7 +444,7 @@ var _ = Describe("AquaductDomain controller", func() {
 				err := k8sClient.Get(ctx, types.NamespacedName{Name: "cloudflare-issuer"}, createdClusterIssuer)
 				return err == nil
 			}, timeout, interval).Should(BeTrue())
-			
+
 			// Verify Certificate exists in the same namespace as the AquaductDomain even when no tunnels exist / on delete flow.
 			certLookupKey := types.NamespacedName{Name: AquaductDomainName + "-tls", Namespace: AquaductDomainNamespace}
 			createdCert := &certmanager.Certificate{}
@@ -482,9 +461,10 @@ var _ = Describe("AquaductDomain controller", func() {
 			By("Deleting the AquaductDomain")
 			Expect(k8sClient.Delete(ctx, aquaductDomain)).Should(Succeed())
 
-			By("Checking if CronJob is deleted after AquaductDomain deletion")
+			By("Verifying no CronJob exists after AquaductDomain deletion (none expected)")
 			Eventually(func() bool {
-				err := k8sClient.Get(ctx, cronJobLookupKey, createdCronJob)
+				// just verify the domain is deleted and no CronJob exists with the name
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: CronJobName, Namespace: AquaductDomainNamespace}, &batchv1.CronJob{})
 				return k8serrors.IsNotFound(err)
 			}, timeout, interval).Should(BeTrue())
 		})

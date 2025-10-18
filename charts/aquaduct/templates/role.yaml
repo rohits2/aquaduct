@@ -93,13 +93,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - batch
-  resources:
-  - cronjobs/status
-  - jobs/status
-  verbs:
-  - get
-- apiGroups:
   - cert-manager.io
   resources:
   - certificates

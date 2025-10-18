@@ -11,6 +11,19 @@ stringData:
   LETSENCRYPT_EMAIL: {{ required "LETSENCRYPT_EMAIL is required. Set .Values.secrets.letsencryptEmail" .Values.secrets.letsencryptEmail | quote }}
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  name: aquaduct-secrets
+  namespace: cert-manager
+  labels:
+    app.kubernetes.io/name: aquaduct
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: Opaque
+stringData:
+  CLOUDFLARE_API_TOKEN: {{ required "CLOUDFLARE_API_TOKEN is required. Set .Values.secrets.cloudflareApiToken" .Values.secrets.cloudflareApiToken | quote }}
+  LETSENCRYPT_EMAIL: {{ required "LETSENCRYPT_EMAIL is required. Set .Values.secrets.letsencryptEmail" .Values.secrets.letsencryptEmail | quote }}
+---
+apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: aquaduct-controller

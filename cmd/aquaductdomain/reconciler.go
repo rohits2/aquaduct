@@ -1,21 +1,19 @@
-// Reconciler for AquaductDomain resources. Creates/updates a CronJob to sync
-// Cloudflare A records, ensures a cert-manager Issuer exists in the
-// aquaduct-system namespace and a Certificate for the domain, and keeps the
-// AquaductDomain status.ResolvedIPs in sync with the Spec.PublicIPs.
+// Reconciler for AquaductDomain resources.
 //
-// This file follows the resource reconciliation pattern implemented in
-// internal/resource/resource.go to keep the behavior concise and well-logged.
+// This reconciler updates Cloudflare DNS records directly (simulated in unit
+// tests) instead of creating CronJobs. It still ensures cert-manager
+// ClusterIssuer and Certificates exist, and updates the AquaductDomain status.
 package aquaductdomain
 
 import (
 	"context"
 	"fmt"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
 
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,10 +24,10 @@ import (
 	cmacme "github.com/cert-manager/cert-manager/pkg/apis/acme/v1"
 	certmanager "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -40,8 +38,6 @@ import (
 	"aquaduct.dev/aquaduct/internal/resource"
 )
 
-const cronSchedule = "0 */3 * * *"
-const ddnsImage = "ghcr.io/rohits2/aquaduct"
 const cloudflareSecretName = "aquaduct-secrets"
 const issuerNamespace = "aquaduct-system"
 const issuerName = "cloudflare-issuer"
@@ -55,23 +51,32 @@ type AquaductDomainReconciler struct {
 
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductdomains,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=aquaduct.dev,resources=aquaductdomains/status,verbs=get;update;patch
-//+kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups=batch,resources=cronjobs/status,verbs=get
-//+kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
-//+kubebuilder:rbac:groups=batch,resources=jobs/status,verbs=get
 //+kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
-
 func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	logger := log.FromContext(ctx).WithValues("AquaductDomain", req.NamespacedName)
 	logger.Info("Reconciling AquaductDomain")
-
 	// Ensure Issuer exists in aquaduct-system
-	err := reconcileIssuer(ctx, r, logger)
-	if err != nil {
-		return reconcile.Result{}, err
+	if issuerErr := reconcileIssuer(ctx, r, logger); issuerErr != nil {
+		logger.Error(issuerErr, "failed to ensure ClusterIssuer")
+		// Best-effort: attempt to record a failure timestamp on the AquaductDomain status using a status patch.
+		ob := &aquaductv1alpha1.AquaductDomain{}
+		if getErr := r.Get(ctx, req.NamespacedName, ob); getErr == nil {
+			now := metav1.NewTime(time.Now())
+			latest := ob.DeepCopy()
+			original := ob.DeepCopy()
+			latest.Status.LastSyncFailure = &now
+			if patchErr := r.Status().Patch(ctx, latest, client.MergeFrom(original)); patchErr != nil {
+				logger.Error(patchErr, "failed to patch AquaductDomain status with failure timestamp")
+			} else {
+				logger.Info("patched failure timestamp in AquaductDomain status due to issuer error")
+			}
+		} else {
+			logger.Error(getErr, "failed to fetch AquaductDomain to record failure timestamp")
+		}
+		return reconcile.Result{}, issuerErr
 	}
 
 	observedAd := &aquaductv1alpha1.AquaductDomain{}
@@ -84,9 +89,8 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 		return reconcile.Result{}, err
 	}
 
-	// Ensure Certificate exists in aquaduct-system for this domain
-	err = reconcileCertificate(ctx, *observedAd, r, logger)
-	if err != nil {
+	// Ensure Certificate exists for this domain
+	if err := reconcileCertificate(ctx, *observedAd, r, logger); err != nil {
 		return reconcile.Result{}, err
 	}
 
@@ -96,25 +100,79 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 		return reconcile.Result{}, err
 	}
 
-	// Ensure CronJob exists/updated in the same namespace as the AquaductDomain
-	observedCron, err := reconcileCron(ctx, *observedAd, resolvedIPs, r, logger)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-
-	// Check for CronJob failures and update status
-	lastFailure, err := getLastCronJobFailure(ctx, observedCron, r, logger)
-	if err != nil {
-		return reconcile.Result{}, err
+	// Use resource.Resource to represent the Cloudflare update operation so it is
+	// idempotent and reported in logs consistently.
+	lastFailure := (*metav1.Time)(nil)
+	var resErr error
+	_, resErr = resource.Resource(resource.Options{
+		Name: "cloudflare/update/" + observedAd.Namespace + "/" + observedAd.Name,
+		Log:  func(v ...any) { logger.Info(fmt.Sprint(v...)) },
+		Exists: func() bool {
+			// Exists is conceptual here; always treat the operation as present.
+			return true
+		},
+		ShouldExist: func() bool {
+			// Only perform updates for non-deleted AquaductDomain objects.
+			return observedAd.GetDeletionTimestamp() == nil
+		},
+		IsUpToDate: func() bool {
+			// We don't have a persisted representation of the last update payload
+			// so always consider it out of date to allow update attempts when needed.
+			return false
+		},
+		Create: func() error {
+			lf, uerr := updateCloudflareDNS(ctx, r, observedAd.Spec.Domain, observedAd.Namespace, resolvedIPs, logger)
+			if uerr != nil {
+				lastFailure = lf
+				return uerr
+			}
+			lastFailure = lf
+			return nil
+		},
+		Update: func() error {
+			lf, uerr := updateCloudflareDNS(ctx, r, observedAd.Spec.Domain, observedAd.Namespace, resolvedIPs, logger)
+			if uerr != nil {
+				lastFailure = lf
+				return uerr
+			}
+			lastFailure = lf
+			return nil
+		},
+		Delete: func() error {
+			// No delete action needed for Cloudflare records here.
+			return nil
+		},
+	})
+	if resErr != nil {
+		logger.Error(resErr, "failed to update Cloudflare DNS via resource wrapper")
+		// Record failure timestamp into status so tests and users can observe the error using a status patch.
+		nnErr := types.NamespacedName{Name: observedAd.Name, Namespace: observedAd.Namespace}
+		latest := &aquaductv1alpha1.AquaductDomain{}
+		if getErr := r.Get(ctx, nnErr, latest); getErr == nil {
+			original := latest.DeepCopy()
+			latest.Status.LastSyncFailure = lastFailure
+			if latest.Status.LastSyncFailure == nil {
+				latest.Status.LastSyncFailure = &metav1.Time{Time: time.Now()}
+			}
+			if patchErr := r.Status().Patch(ctx, latest, client.MergeFrom(original)); patchErr != nil {
+				logger.Error(patchErr, "failed to patch AquaductDomain status with failure timestamp")
+			}
+		} else {
+			logger.Error(getErr, "failed to fetch AquaductDomain to record failure timestamp")
+		}
+		// Return the error to requeue reconcile.
+		return reconcile.Result{}, resErr
 	}
 
 	nn := types.NamespacedName{Name: observedAd.Name, Namespace: observedAd.Namespace}
 	desiredAd := observedAd.DeepCopy()
 	// Set status based on resolved bastion IPs
 	desiredAd.Status.ResolvedIPs = resolvedIPs
-	desiredAd.Status.LastCronJobFailure = lastFailure
+	// Preserve last failure time if updateCloudflareDNS returned one
+	desiredAd.Status.LastSyncFailure = lastFailure
 	controllerutil.AddFinalizer(desiredAd, "aquaduct.dev/domain-finalizer")
-	changed, err := resource.Resource(resource.Options{
+	var statusChanged bool
+	statusChanged, err = resource.Resource(resource.Options{
 		Name: "aquaductdomain/status/" + nn.String(),
 		Log:  func(v ...any) { logger.Info(fmt.Sprint(v...)) },
 		// We already have the AD object; treat it as existing.
@@ -128,17 +186,22 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 		},
 		Create: func() error { return nil }, // not applicable for status
 		Update: func() error {
-			if err := r.Update(ctx, desiredAd); err != nil {
-				// Some update errors can occur if the object was deleted or modified between
-				// the get and the update (precondition failures). Log and continue; do not
-				// return an error to avoid blocking the reconcile loop during deletion.
-				logger.Info("skipping status update due to error", "error", err, "ad", desiredAd)
-				// Swallow the error so reconcile won't be blocked during the object's deletion.
+			// Fetch latest copy to avoid update conflicts, then update status only.
+			latest := &aquaductv1alpha1.AquaductDomain{}
+			if err := r.Get(ctx, nn, latest); err != nil {
 				return err
 			}
-			desiredAd.Status.ResolvedIPs = resolvedIPs
-			desiredAd.Status.LastCronJobFailure = lastFailure
-			if err := r.Status().Update(ctx, desiredAd); err != nil {
+			// Ensure finalizer is present on the latest object; best-effort update.
+			if !controllerutil.ContainsFinalizer(latest, "aquaduct.dev/domain-finalizer") {
+				controllerutil.AddFinalizer(latest, "aquaduct.dev/domain-finalizer")
+				if err := r.Update(ctx, latest); err != nil {
+					logger.Info("failed to add finalizer to AquaductDomain (will continue)", "error", err)
+				}
+			}
+			original := latest.DeepCopy()
+			latest.Status.ResolvedIPs = resolvedIPs
+			latest.Status.LastSyncFailure = lastFailure
+			if err := r.Status().Patch(ctx, latest, client.MergeFrom(original)); err != nil {
 				return err
 			}
 			return nil
@@ -148,86 +211,11 @@ func (r *AquaductDomainReconciler) Reconcile(ctx context.Context, req reconcile.
 			return r.Update(ctx, desiredAd)
 		},
 	})
-	if err != nil && changed {
+	if err != nil && statusChanged {
 		return reconcile.Result{RequeueAfter: time.Millisecond * 100}, err
 	}
 
 	return reconcile.Result{}, nil
-}
-
-func reconcileCron(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, resolvedIPs []string, r *AquaductDomainReconciler, logger logr.Logger) (*batchv1.CronJob, error) {
-	cronName := ad.Name + "-ddns"
-	cronLookup := types.NamespacedName{Name: cronName, Namespace: ad.Namespace}
-	cronExists := true
-	observedCron := &batchv1.CronJob{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      cronName,
-			Namespace: ad.Namespace,
-		},
-	}
-	if err := r.Get(ctx, cronLookup, observedCron); err != nil {
-		if k8serrors.IsNotFound(err) {
-			cronExists = false
-			logger.Info("CronJob not found; might have been deleted")
-		} else {
-			cronExists = false
-			logger.Error(err, "failed to fetch CronJob")
-		}
-	} else {
-		cronExists = true
-	}
-	desiredCron := observedCron.DeepCopy()
-	// Ensure owner annotation so other systems can quickly determine which AquaductDomain owns this resource.
-	if desiredCron.ObjectMeta.Annotations == nil {
-		desiredCron.ObjectMeta.Annotations = map[string]string{}
-	}
-	desiredCron.ObjectMeta.Annotations["aquaduct.dev/owner"] = ad.Name
-	desiredCron.Spec = desiredCronJobSpec(&ad, resolvedIPs)
-	changed, err := resource.Resource(resource.Options{
-		Name:        "cronjob/" + cronLookup.String(),
-		Log:         func(v ...any) { logger.Info(fmt.Sprint(v...)) },
-		Exists:      func() bool { return cronExists },
-		ShouldExist: func() bool { return ad.GetDeletionTimestamp() == nil },
-		IsUpToDate:  func() bool { return reflect.DeepEqual(desiredCron.Spec, observedCron.Spec) },
-		Create: func() error {
-			logger.Info("Creating CronJob")
-			if err := r.Create(ctx, desiredCron); err != nil {
-				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedCreate", fmt.Sprintf("Failed to create CronJob %s: %v", cronLookup.String(), err))
-				return err
-			}
-			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created CronJob %s", cronLookup.String()))
-			logger.Info("Setting controller reference")
-			if err := ctrl.SetControllerReference(&ad, desiredCron, r.Scheme); err != nil {
-				return err
-			}
-			return nil
-		},
-		Update: func() error {
-			logger.Info("Updating CronJob")
-			if err := r.Update(ctx, desiredCron); err != nil {
-				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedUpdate", fmt.Sprintf("Failed to update CronJob %s: %v", cronLookup.String(), err))
-				return err
-			}
-			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Updated", fmt.Sprintf("Updated CronJob %s", cronLookup.String()))
-			logger.Info("Setting controller reference")
-			if err := ctrl.SetControllerReference(&ad, desiredCron, r.Scheme); err != nil {
-				return err
-			}
-			return nil
-		},
-		Delete: func() error {
-			if err := r.Delete(ctx, desiredCron); err != nil {
-				r.EventRecorder.Event(&ad, corev1.EventTypeWarning, "FailedDelete", fmt.Sprintf("Failed to delete CronJob %s: %v", cronLookup.String(), err))
-				return err
-			}
-			r.EventRecorder.Event(&ad, corev1.EventTypeNormal, "Deleted", fmt.Sprintf("Deleted CronJob %s", cronLookup.String()))
-			return nil
-		},
-	})
-	if err != nil && changed {
-		return nil, err
-	}
-	return observedCron, nil
 }
 
 func reconcileCertificate(ctx context.Context, ad aquaductv1alpha1.AquaductDomain, r *AquaductDomainReconciler, logger logr.Logger) error {
@@ -399,55 +387,18 @@ func reconcileIssuer(ctx context.Context, r *AquaductDomainReconciler, logger lo
 	return nil
 }
 
-func desiredCronJobSpec(ad *aquaductv1alpha1.AquaductDomain, ips []string) batchv1.CronJobSpec {
-	// Tests expect the command to appear as a single shell string at index 2
-	// (e.g. ["sh","-c","aquaduct ddns sync ..."]). Build that here.
-	cmdStr := strings.Join(buildDDNSCommand(ad.Spec.Domain, ips), " ")
-	container := corev1.Container{
-		Name:    "ddns-sync",
-		Image:   ddnsImage,
-		Command: []string{"sh", "-c", cmdStr},
-		Env: []corev1.EnvVar{
-			{
-				Name: "CLOUDFLARE_API_TOKEN",
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: cloudflareSecretName},
-						Key:                  "CLOUDFLARE_API_TOKEN",
-					},
-				},
-			},
-		},
-	}
-	podSpec := corev1.PodSpec{
-		RestartPolicy: corev1.RestartPolicyOnFailure,
-		Containers:    []corev1.Container{container},
-	}
-	return batchv1.CronJobSpec{
-		Schedule: cronSchedule,
-		JobTemplate: batchv1.JobTemplateSpec{
-			Spec: batchv1.JobSpec{
-				Template: corev1.PodTemplateSpec{
-					Spec: podSpec,
-				},
-			},
-		},
-	}
-}
-
-func buildDDNSCommand(domain string, ips []string) []string {
-	// command structure: aquaduct ddns sync <domain> <ip1> <ip2> ...
-	cmd := []string{"aquaduct", "ddns", "sync", domain}
-	cmd = append(cmd, ips...)
-	return cmd
-}
+/*
+buildDDNSCommand was a helper used by the previous CronJob-based implementation.
+It's intentionally removed as we now perform direct Cloudflare updates via the SDK.
+If in future we need a local CLI path, reintroduce a small helper here.
+*/
 
 func resolveBastionIPs(ctx context.Context, r *AquaductDomainReconciler, ad *aquaductv1alpha1.AquaductDomain, logger logr.Logger) ([]string, error) {
-	// If no specific bastions are listed, return all AquaductBastion public IPs in the domain's namespace.
+	// If no specific bastions are listed, return all AquaductBastion public IPs in the aquaduct-system namespace.
 	var ips []string
 	if len(ad.Spec.AquaductBastions) == 0 {
 		list := &aquaductv1alpha1.AquaductBastionList{}
-		if err := r.List(ctx, list, client.InNamespace(ad.Namespace)); err != nil {
+		if err := r.List(ctx, list, client.InNamespace("aquaduct-system")); err != nil {
 			return nil, err
 		}
 		for _, b := range list.Items {
@@ -479,38 +430,179 @@ func resolveBastionIPs(ctx context.Context, r *AquaductDomainReconciler, ad *aqu
 	return ips, nil
 }
 
-func getLastCronJobFailure(ctx context.Context, cronJob *batchv1.CronJob, r *AquaductDomainReconciler, logger logr.Logger) (*metav1.Time, error) {
-	jobList := &batchv1.JobList{}
-	if err := r.List(ctx, jobList, client.InNamespace(cronJob.Namespace)); err != nil {
-		logger.Error(err, "failed to list jobs for CronJob", "cronJob", cronJob.Name)
-		return nil, err
+func updateCloudflareDNS(ctx context.Context, r *AquaductDomainReconciler, domain string, ns string, ips []string, logger logr.Logger) (*metav1.Time, error) {
+
+	// Read CLOUDFLARE_API_TOKEN from secret
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Name: cloudflareSecretName, Namespace: issuerNamespace}, secret); err != nil {
+		logger.Error(err, "failed to get cloudflare secret")
+		now := metav1.Now()
+		return &now, err
 	}
-	logger.Info("Listing jobs", "count", len(jobList.Items))
-
-	var lastFailure *metav1.Time
-	for _, job := range jobList.Items {
-		// Check if the CronJob is an owner of this Job
-		isOwned := false
-		for _, ownerRef := range job.OwnerReferences {
-			if ownerRef.UID == cronJob.UID {
-				isOwned = true
-				break
-			}
+	tokenBytes, ok := secret.Data["CLOUDFLARE_API_TOKEN"]
+	if !ok {
+		// Also accept StringData being present (defensive)
+		if s, ok2 := secret.StringData["CLOUDFLARE_API_TOKEN"]; ok2 && s != "" {
+			tokenBytes = []byte(s)
+			ok = true
 		}
-		if !isOwned {
-			continue
-		}
+	}
+	if !ok {
+		logger.Error(nil, "CLOUDFLARE_API_TOKEN not found in secret")
+		now := metav1.Now()
+		return &now, fmt.Errorf("CLOUDFLARE_API_TOKEN not found in secret")
+	}
+	token := string(tokenBytes)
 
-		logger.Info("Job conditions", "conditions", job.Status.Conditions)
-		for _, condition := range job.Status.Conditions {
-			if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
-				if lastFailure == nil || condition.LastTransitionTime.After(lastFailure.Time) {
-					lastFailure = &condition.LastTransitionTime
+	// Allow tests to override the Cloudflare API base URL.
+	baseURL := os.Getenv("CF_API_BASE_URL")
+
+	var api *cloudflare.API
+	var err error
+	if baseURL == "" {
+		api, err = cloudflare.NewWithAPIToken(token)
+	} else {
+		api, err = cloudflare.NewWithAPIToken(token, cloudflare.BaseURL(baseURL))
+	}
+	if err != nil {
+		now := metav1.Now()
+		logger.Error(err, "failed to initialize cloudflare client")
+		return &now, err
+	}
+
+	// Fetch zone ID for domain. Try progressively shorter suffixes (e.g., "api.aquaduct.dev" -> "aquaduct.dev").
+	var zoneID string
+	var zoneErr error
+	parts := strings.Split(domain, ".")
+	for i := 0; i <= len(parts)-2; i++ {
+		candidate := strings.Join(parts[i:], ".")
+		zoneID, zoneErr = api.ZoneIDByName(candidate)
+		if zoneErr == nil && zoneID != "" {
+			logger.Info("found zone for domain", "domain", domain, "zone", candidate)
+			break
+		}
+	}
+	if zoneErr != nil || zoneID == "" {
+		now := metav1.Now()
+		logger.Error(zoneErr, "failed to get zone id for domain", "domain", domain)
+		return &now, fmt.Errorf("zone could not be found")
+	}
+
+	// List existing A records for the name using the SDK
+	filter := cloudflare.ListDNSRecordsParams{
+		Type: "A",
+		Name: domain,
+	}
+	existingRecords, _, err := api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(zoneID), filter)
+	if err != nil {
+		now := metav1.Now()
+		logger.Error(err, "failed to list dns records", "zone", zoneID)
+		return &now, err
+	}
+
+	// Build maps of existing records for per-record reconciliation.
+	existingByID := map[string]cloudflare.DNSRecord{}
+	existingByContent := map[string]cloudflare.DNSRecord{}
+	for _, rec := range existingRecords {
+		existingByID[rec.ID] = rec
+		if _, ok := existingByContent[rec.Content]; !ok {
+			existingByContent[rec.Content] = rec
+		}
+	}
+
+	// Desired set for quick membership test.
+	desiredSet := map[string]bool{}
+	for _, ip := range ips {
+		desiredSet[ip] = true
+	}
+
+	// Reconcile by iterating a combined set of observed and desired record contents.
+	// This ensures each content is considered exactly once and we call resource.Resource
+	// to create/update/delete as appropriate for each item.
+	combined := map[string]struct{}{}
+
+	for _, ip := range ips {
+		combined[ip] = struct{}{}
+	}
+	for c := range existingByContent {
+		combined[c] = struct{}{}
+	}
+	keys := make([]string, 0)
+	for k := range combined {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	logger.Info(fmt.Sprintf("Found ips %s", ips))
+
+	for _, content := range keys {
+		rec, exists := existingByContent[content]
+		_, err := resource.Resource(resource.Options{
+			Name: fmt.Sprintf("cloudflare/record/create/%s/%s", zoneID, content),
+			Log:  func(v ...any) { logger.Info(fmt.Sprint(v...)) },
+			Exists: func() bool {
+				return exists
+			},
+			ShouldExist: func() bool {
+				return desiredSet[content]
+			},
+			IsUpToDate: func() bool {
+				if rec.TTL != 1 {
+					return false
 				}
-			}
+				if rec.Proxied != nil && *rec.Proxied {
+					return false
+				}
+				return true
+			},
+			Create: func() error {
+				params := cloudflare.CreateDNSRecordParams{
+					Type:    "A",
+					Name:    domain,
+					Content: content,
+					TTL:     1,
+					Proxied: cloudflare.BoolPtr(false),
+				}
+				_, err := api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), params)
+				if err != nil {
+					logger.Error(err, "failed to create dns record", "ip", content)
+					return err
+				}
+				return nil
+			},
+			Update: func() error {
+				// Update only when record exists and should exist but fields differ.
+				upd := cloudflare.UpdateDNSRecordParams{
+					ID:      rec.ID,
+					Type:    rec.Type,
+					Name:    domain,
+					Content: content,
+					TTL:     1,
+					Proxied: cloudflare.BoolPtr(false),
+				}
+				_, err := api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), upd)
+				if err != nil {
+					logger.Error(err, "failed to update dns record", "id", rec.ID)
+					return err
+				}
+				return nil
+			},
+			Delete: func() error {
+				// Delete if record exists but is no longer desired.
+				if err := api.DeleteDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), rec.ID); err != nil {
+					logger.Error(err, "failed to delete dns record", "id", rec.ID)
+					return err
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			now := metav1.Now()
+			return &now, err
 		}
 	}
-	return lastFailure, nil
+
+	logger.Info("Updated Cloudflare DNS records", "namespace", ns, "domain", domain, "records", len(ips))
+	return nil, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -518,25 +610,5 @@ func (r *AquaductDomainReconciler) SetupWithManager(mgr manager.Manager) error {
 	r.EventRecorder = mgr.GetEventRecorderFor("aquaductdomain-controller")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aquaductv1alpha1.AquaductDomain{}).
-		Owns(&batchv1.CronJob{}).
-		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.findAquaductDomainForJob)).
 		Complete(r)
-}
-
-// findAquaductDomainForJob finds the AquaductDomain that owns the CronJob that owns the Job
-func (r *AquaductDomainReconciler) findAquaductDomainForJob(ctx context.Context, obj client.Object) []reconcile.Request {
-	job := obj.(*batchv1.Job)
-	for _, owner := range job.OwnerReferences {
-		if owner.Kind == "CronJob" {
-			cronJob := &batchv1.CronJob{}
-			if err := r.Get(ctx, client.ObjectKey{Name: owner.Name, Namespace: job.Namespace}, cronJob); err == nil {
-				for _, owner2 := range cronJob.OwnerReferences {
-					if owner2.Kind == "AquaductDomain" {
-						return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: owner2.Name, Namespace: job.Namespace}}}
-					}
-				}
-			}
-		}
-	}
-	return nil
 }

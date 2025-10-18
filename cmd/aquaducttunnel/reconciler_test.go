@@ -16,10 +16,10 @@ import (
 
 var _ = Describe("AquaductTunnel controller", func() {
 	const (
-		TunnelName      = "test-tunnel"
-		Namespace       = "aquaduct-system"
-		Timeout         = time.Second * 10
-		Interval        = time.Millisecond * 250
+		TunnelName = "test-tunnel"
+		Namespace  = "aquaduct-system"
+		Timeout    = time.Second * 10
+		Interval   = time.Millisecond * 250
 	)
 
 	Context("When reconciling an AquaductTunnel", func() {

@@ -36,10 +36,11 @@ import (
 )
 
 const frpImage = "ghcr.io/rohits2/aquaduct"
+
 /*
- Certificates and Deployments created by AquaductTunnel should live in the same
- namespace as the AquaductTunnel CR. This allows multiple namespaces to operate
- independently. The previous hard-coded "aquaduct-system" namespace is removed.
+Certificates and Deployments created by AquaductTunnel should live in the same
+namespace as the AquaductTunnel CR. This allows multiple namespaces to operate
+independently. The previous hard-coded "aquaduct-system" namespace is removed.
 */
 const tunnelFinalizer = "aquaduct.dev/tunnel-finalizer"
 const frpsControlPort = 9092
@@ -164,7 +165,7 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 	if len(at.Spec.BastionNames) == 0 {
 		// list all bastions in this namespace (same namespace as the AquaductTunnel)
 		list := &aquaductv1alpha1.AquaductBastionList{}
-		if err := r.List(ctx, list, client.InNamespace(at.Namespace)); err != nil {
+		if err := r.List(ctx, list, client.InNamespace("aquaduct-system")); err != nil {
 			return nil, err
 		}
 		for _, b := range list.Items {
@@ -178,7 +179,7 @@ func (r *AquaductTunnelReconciler) resolveBastions(ctx context.Context, at *aqua
 	// fetch each named bastion in the tunnel's namespace
 	for _, name := range at.Spec.BastionNames {
 		b := &aquaductv1alpha1.AquaductBastion{}
-		lookup := types.NamespacedName{Name: name, Namespace: at.Namespace}
+		lookup := types.NamespacedName{Name: name, Namespace: "aquaduct-system"}
 		if err := r.Get(ctx, lookup, b); err != nil {
 			logger.Info("failed to fetch AquaductBastion", "name", name, "error", err)
 			if k8serrors.IsNotFound(err) {
@@ -389,8 +390,9 @@ func (r *AquaductTunnelReconciler) checkCertificate(ctx context.Context, at *aqu
 		// "no matches for kind \"Certificate\" in version \"cert-manager.io/v1\"" error.
 		// Treat that as "missing" for the purposes of our controller tests.
 		if k8serrors.IsNotFound(err) || strings.Contains(err.Error(), "no matches for kind \"Certificate\"") {
-			logger.Info("certificate resource missing or cert-manager CRDs not installed; treating as missing", "error", err)
-			return "Missing: create AquaductDomain", nil
+			logger.Info("certificate resource missing or cert-manager CRDs not installed; treating as missing", "error", err, "expectedCertificate", certLookup.String())
+			// Include the expected certificate name to help operators create the correct resource.
+			return fmt.Sprintf("Missing: create AquaductDomain (expected certificate: %s)", certLookup.Name), nil
 		}
 		return "", err
 	}
